@@ -155,6 +155,102 @@ const VALID_VIOLATION_TYPES: ViolationType[] = [
   'shortcut_blocked',
 ];
 
+function getFirebaseProjectId(): string | null {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (!fs.existsSync(cfgPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: unknown };
+    return typeof raw.projectId === 'string' && raw.projectId.trim() ? raw.projectId.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+let cachedCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function fetchFirebasePublicCerts(): Promise<Record<string, string>> {
+  if (cachedCerts && Date.now() < cachedCerts.expiresAt) {
+    return cachedCerts.certs;
+  }
+  const res = await fetch(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
+  );
+  if (!res.ok) {
+    throw new Error('Gagal mengambil sertifikat publik Google Firebase.');
+  }
+  const certs = (await res.json()) as Record<string, string>;
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+  cachedCerts = {
+    certs,
+    expiresAt: Date.now() + Math.max(60, maxAgeSec) * 1000,
+  };
+  return certs;
+}
+
+async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<{ uid: string; email: string; name: string } | null> {
+  const projectId = getFirebaseProjectId();
+  if (!projectId) return null;
+
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, sigB64] = parts;
+
+  try {
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+    };
+
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    const certs = await fetchFirebasePublicCerts();
+    const cert = certs[header.kid];
+    if (!cert) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const signatureValid = verifier.verify(cert, Buffer.from(sigB64, 'base64url'));
+    if (!signatureValid) return null;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      payload.aud !== projectId ||
+      payload.iss !== `https://securetoken.google.com/${projectId}` ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= nowSec ||
+      typeof payload.iat !== 'number' ||
+      payload.iat > nowSec + 120 ||
+      typeof payload.sub !== 'string' ||
+      !payload.sub ||
+      payload.email_verified !== true
+    ) {
+      return null;
+    }
+
+    return {
+      uid: payload.sub,
+      email: typeof payload.email === 'string' ? payload.email : '',
+      name: typeof payload.name === 'string' ? payload.name : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
@@ -424,6 +520,97 @@ async function startServer() {
       exp: Date.now() + 8 * 60 * 60 * 1000,
     });
     res.json({ token });
+  });
+
+  // Teacher Google Firebase Authentication login
+  app.post('/api/teacher/google-login', async (req, res) => {
+    const raw = extractBearer(req);
+    if (!raw) {
+      res.status(401).json({ error: 'Token identitas Google Firebase diperlukan.' });
+      return;
+    }
+
+    const verified = await verifyFirebaseIdToken(raw);
+    if (!verified) {
+      res.status(401).json({
+        error: 'Token Google Firebase tidak valid atau email belum terverifikasi.',
+      });
+      return;
+    }
+
+    const token = signToken({
+      role: 'teacher',
+      exp: Date.now() + 8 * 60 * 60 * 1000,
+    });
+    res.json({
+      token,
+      uid: verified.uid,
+      email: verified.email,
+      name: verified.name,
+    });
+  });
+
+  // Sync structured student roster from Google Sheets or Firebase Firestore
+  app.post('/api/teacher/roster/sync', requireTeacherAuth, (req, res) => {
+    const body = req.body as {
+      students?: unknown;
+      mode?: unknown;
+    };
+
+    if (!Array.isArray(body.students) || body.students.length === 0) {
+      res.status(400).json({ error: 'Daftar peserta tidak boleh kosong.' });
+      return;
+    }
+
+    const mode = body.mode === 'merge' ? 'merge' : 'replace';
+    const cleanStudents: StudentIdentity[] = [];
+    for (const item of body.students.slice(0, 5000)) {
+      if (!item || typeof item !== 'object') continue;
+      const raw = item as Record<string, unknown>;
+      const nis = typeof raw.nis === 'string' ? raw.nis.trim().slice(0, 32) : '';
+      const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 80) : '';
+      const className =
+        typeof raw.className === 'string' && raw.className.trim()
+          ? raw.className.trim().slice(0, 24)
+          : '-';
+      const token =
+        typeof raw.token === 'string' ? normalizeToken(raw.token).slice(0, 32) : '';
+      const allowedSubject = normalizeAllowedSubject(
+        typeof raw.allowedSubject === 'string' ? raw.allowedSubject : 'semua'
+      );
+
+      if (!nis || !name || !token) continue;
+      cleanStudents.push({ nis, name, className, token, allowedSubject });
+    }
+
+    if (cleanStudents.length === 0) {
+      res.status(400).json({
+        error: 'Tidak ada data peserta valid (NIS, Nama, dan Token wajib terisi).',
+      });
+      return;
+    }
+
+    const store = loadStore();
+    if (mode === 'replace') {
+      store.roster = cleanStudents;
+    } else {
+      const byNis = new Map<string, StudentIdentity>();
+      for (const existing of store.roster) {
+        byNis.set(normalizeText(existing.nis), existing);
+      }
+      for (const incoming of cleanStudents) {
+        byNis.set(normalizeText(incoming.nis), incoming);
+      }
+      store.roster = Array.from(byNis.values());
+    }
+    store.isCustomRoster = true;
+    saveStore(store);
+
+    res.json({
+      syncedCount: cleanStudents.length,
+      totalRosterCount: store.roster.length,
+      roster: store.roster,
+    });
   });
 
   // Teacher dashboard data

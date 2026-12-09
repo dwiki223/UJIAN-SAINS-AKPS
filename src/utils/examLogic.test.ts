@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   formatDuration,
   gradeExamSubmission,
+  mapTableRowsToStudents,
   parseCsvRoster,
   verifyStudentToken,
 } from './examLogic.ts';
@@ -121,4 +122,22 @@ test('formatDuration formats seconds into MM:SS and HH:MM:SS', () => {
   assert.equal(formatDuration(0), '00:00');
   assert.equal(formatDuration(65), '01:05');
   assert.equal(formatDuration(3661), '01:01:01');
+});
+
+test('mapTableRowsToStudents maps Google Sheets 2D arrays to StudentIdentity records', () => {
+  const rows = [
+    ['NIS', 'Nama Lengkap', 'Kelas', 'Token', 'Mata Pelajaran'],
+    ['2026101', 'Rina Kartika', '8A', 'uji-8a101', 'Matematika'],
+    ['2026102', 'Bagus Setiawan', '8B', 'UJI-8B102', 'Semua'],
+    ['', '', '', '', ''],
+    ['2026103', 'Tanpa Token', '8C', '', 'IPA'],
+  ];
+
+  const mapped = mapTableRowsToStudents(rows);
+  assert.equal(mapped.students.length, 2);
+  assert.equal(mapped.errors.length, 1);
+  assert.equal(mapped.students[0].nis, '2026101');
+  assert.equal(mapped.students[0].token, 'UJI-8A101');
+  assert.equal(mapped.students[0].allowedSubject, 'matematika');
+  assert.equal(mapped.students[1].allowedSubject, 'semua');
 });

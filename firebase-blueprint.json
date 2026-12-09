@@ -1,0 +1,292 @@
+{
+  "entities": {
+    "UserWorkspaceProfile": {
+      "title": "UserWorkspaceProfile",
+      "description": "Profil dan pengaturan ruang kerja guru/pengawas yang terhubung ke Firebase dan Google Workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID Firebase pemilik akun."
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Email Google terverifikasi milik pengawas."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Nama tampilan pengawas."
+        },
+        "allowRetake": {
+          "type": "boolean",
+          "description": "Apakah siswa diizinkan mengulang ujian pada mapel yang sama."
+        },
+        "totalRosterCount": {
+          "type": "number",
+          "description": "Jumlah peserta aktif pada daftar token."
+        },
+        "totalSubmissionsCount": {
+          "type": "number",
+          "description": "Jumlah hasil ujian yang tersinkron."
+        },
+        "lastSyncedAt": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Waktu sinkronisasi terakhir dalam format ISO."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp saat profil dibuat."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp saat profil diperbarui."
+        }
+      },
+      "required": [
+        "ownerId",
+        "email",
+        "displayName",
+        "allowRetake",
+        "totalRosterCount",
+        "totalSubmissionsCount",
+        "lastSyncedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RosterStudent": {
+      "title": "RosterStudent",
+      "description": "Data identitas dan token peserta ujian yang disinkronkan dari Excel/Google Sheets.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID pengawas pemilik data peserta."
+        },
+        "nis": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Nomor Induk Siswa."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Nama lengkap siswa."
+        },
+        "className": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "description": "Kelas atau rombel siswa."
+        },
+        "token": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Token unik ujian siswa."
+        },
+        "allowedSubject": {
+          "type": "string",
+          "enum": ["semua", "matematika", "ipa", "ips"],
+          "maxLength": 16,
+          "description": "Mata pelajaran yang diizinkan untuk token ini."
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["manual", "excel", "google_sheets", "google_drive"],
+          "maxLength": 24,
+          "description": "Asal sumber data peserta."
+        },
+        "sourceLabel": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Nama berkas atau spreadsheet asal."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp saat data dibuat."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp saat data diperbarui."
+        }
+      },
+      "required": [
+        "ownerId",
+        "nis",
+        "name",
+        "className",
+        "token",
+        "allowedSubject",
+        "sourceType",
+        "sourceLabel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ExamResultRecord": {
+      "title": "ExamResultRecord",
+      "description": "Rekap hasil penilaian otomatis dan log pelanggaran anti-kecurangan milik pengawas.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID pengawas pemilik arsip nilai."
+        },
+        "submissionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID unik sesi pengumpulan ujian."
+        },
+        "nis": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "NIS siswa."
+        },
+        "studentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Nama lengkap siswa."
+        },
+        "className": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "description": "Kelas siswa."
+        },
+        "token": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Token ujian yang digunakan."
+        },
+        "subject": {
+          "type": "string",
+          "enum": ["matematika", "ipa", "ips"],
+          "maxLength": 16,
+          "description": "ID mata pelajaran."
+        },
+        "subjectName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Nama mata pelajaran."
+        },
+        "score": {
+          "type": "number",
+          "description": "Nilai akhir skala 0-100."
+        },
+        "correctCount": {
+          "type": "number",
+          "description": "Jumlah jawaban benar."
+        },
+        "wrongCount": {
+          "type": "number",
+          "description": "Jumlah jawaban salah."
+        },
+        "unansweredCount": {
+          "type": "number",
+          "description": "Jumlah soal kosong."
+        },
+        "totalQuestions": {
+          "type": "number",
+          "description": "Total butir soal."
+        },
+        "passed": {
+          "type": "boolean",
+          "description": "Status ketuntasan KKM."
+        },
+        "predicate": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Predikat nilai."
+        },
+        "durationSeconds": {
+          "type": "number",
+          "description": "Durasi pengerjaan dalam detik."
+        },
+        "violationCount": {
+          "type": "number",
+          "description": "Jumlah pelanggaran pengunci layar."
+        },
+        "autoSubmittedByLock": {
+          "type": "boolean",
+          "description": "Apakah ujian dikumpulkan otomatis oleh pengunci layar."
+        },
+        "submittedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Waktu pengumpulan ISO."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp saat arsip dibuat."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp saat arsip diperbarui."
+        }
+      },
+      "required": [
+        "ownerId",
+        "submissionId",
+        "nis",
+        "studentName",
+        "className",
+        "token",
+        "subject",
+        "subjectName",
+        "score",
+        "correctCount",
+        "wrongCount",
+        "unansweredCount",
+        "totalQuestions",
+        "passed",
+        "predicate",
+        "durationSeconds",
+        "violationCount",
+        "autoSubmittedByLock",
+        "submittedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspaceProfile" },
+      "description": "Dokumen induk profil pengawas dan status sinkronisasi ruang kerja."
+    },
+    "/users/{userId}/roster/{studentId}": {
+      "schema": { "$ref": "#/entities/RosterStudent" },
+      "description": "Subkoleksi daftar identitas dan token siswa milik pengawas."
+    },
+    "/users/{userId}/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/ExamResultRecord" },
+      "description": "Subkoleksi arsip hasil ujian otomatis dan log pelanggaran milik pengawas."
+    }
+  }
+}

@@ -255,6 +255,57 @@ export function parseCsvRoster(csvText: string): {
   return { students, errors };
 }
 
+export function mapTableRowsToStudents(rows: string[][]): {
+  students: StudentIdentity[];
+  errors: string[];
+} {
+  const nonEmptyRows = rows.filter((row) => row.some((cell) => String(cell ?? '').trim().length > 0));
+  if (nonEmptyRows.length < 2) {
+    return {
+      students: [],
+      errors: ['Spreadsheet harus memiliki baris header dan minimal 1 baris data identitas siswa.'],
+    };
+  }
+
+  const headers = nonEmptyRows[0].map((cell) => String(cell ?? '').trim());
+  const { nisIdx, nameIdx, classIdx, tokenIdx, subjectIdx } = mapHeaderColumns(headers);
+
+  if (nameIdx === -1 || tokenIdx === -1) {
+    return {
+      students: [],
+      errors: ['Kolom wajib "Nama" dan "Token" tidak ditemukan pada baris header.'],
+    };
+  }
+
+  const students: StudentIdentity[] = [];
+  const errors: string[] = [];
+
+  for (let i = 1; i < nonEmptyRows.length; i += 1) {
+    const cols = nonEmptyRows[i];
+    const name = String(cols[nameIdx] ?? '').trim();
+    const token = normalizeToken(String(cols[tokenIdx] ?? ''));
+    const nis = nisIdx !== -1 ? String(cols[nisIdx] ?? '').trim() : `SISWA-${i}`;
+    const className = classIdx !== -1 ? String(cols[classIdx] ?? '').trim() || '-' : '-';
+    const allowedSubject =
+      subjectIdx !== -1 ? normalizeAllowedSubject(String(cols[subjectIdx] ?? '')) : 'semua';
+
+    if (!name || !token) {
+      errors.push(`Baris ${i + 1} dilewati karena Nama atau Token kosong.`);
+      continue;
+    }
+
+    students.push({
+      nis: nis || `SISWA-${i}`,
+      name,
+      className,
+      token,
+      allowedSubject,
+    });
+  }
+
+  return { students, errors };
+}
+
 export function formatDuration(seconds: number): string {
   const safe = Math.max(0, Math.floor(seconds));
   const hrs = Math.floor(safe / 3600);

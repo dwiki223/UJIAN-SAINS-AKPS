@@ -1,0 +1,268 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isParentOwner(userId) {
+      return isOwner(userId)
+        && exists(/databases/$(database)/documents/users/$(userId))
+        && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    function isParentOwnerAfter(userId) {
+      return isOwner(userId)
+        && existsAfter(/databases/$(database)/documents/users/$(userId))
+        && getAfter(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidUserWorkspaceProfile(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'email',
+          'displayName',
+          'allowRetake',
+          'totalRosterCount',
+          'totalSubmissionsCount',
+          'lastSyncedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'email',
+          'displayName',
+          'allowRetake',
+          'totalRosterCount',
+          'totalSubmissionsCount',
+          'lastSyncedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() <= 100
+        && data.allowRetake is bool
+        && data.totalRosterCount is number && data.totalRosterCount >= 0 && data.totalRosterCount <= 50000
+        && data.totalSubmissionsCount is number && data.totalSubmissionsCount >= 0 && data.totalSubmissionsCount <= 100000
+        && data.lastSyncedAt is string && data.lastSyncedAt.size() >= 1 && data.lastSyncedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRosterStudent(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'nis',
+          'name',
+          'className',
+          'token',
+          'allowedSubject',
+          'sourceType',
+          'sourceLabel',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'nis',
+          'name',
+          'className',
+          'token',
+          'allowedSubject',
+          'sourceType',
+          'sourceLabel',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.nis is string && data.nis.size() >= 1 && data.nis.size() <= 32
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.className is string && data.className.size() >= 1 && data.className.size() <= 24
+        && data.token is string && data.token.size() >= 1 && data.token.size() <= 32
+        && data.allowedSubject is string && data.allowedSubject.size() <= 16
+        && data.allowedSubject in ['semua', 'matematika', 'ipa', 'ips']
+        && data.sourceType is string && data.sourceType.size() <= 24
+        && data.sourceType in ['manual', 'excel', 'google_sheets', 'google_drive']
+        && data.sourceLabel is string && data.sourceLabel.size() <= 160
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExamResultRecord(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'submissionId',
+          'nis',
+          'studentName',
+          'className',
+          'token',
+          'subject',
+          'subjectName',
+          'score',
+          'correctCount',
+          'wrongCount',
+          'unansweredCount',
+          'totalQuestions',
+          'passed',
+          'predicate',
+          'durationSeconds',
+          'violationCount',
+          'autoSubmittedByLock',
+          'submittedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'submissionId',
+          'nis',
+          'studentName',
+          'className',
+          'token',
+          'subject',
+          'subjectName',
+          'score',
+          'correctCount',
+          'wrongCount',
+          'unansweredCount',
+          'totalQuestions',
+          'passed',
+          'predicate',
+          'durationSeconds',
+          'violationCount',
+          'autoSubmittedByLock',
+          'submittedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.submissionId)
+        && data.nis is string && data.nis.size() >= 1 && data.nis.size() <= 32
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 80
+        && data.className is string && data.className.size() >= 1 && data.className.size() <= 24
+        && data.token is string && data.token.size() >= 1 && data.token.size() <= 32
+        && data.subject is string && data.subject.size() <= 16
+        && data.subject in ['matematika', 'ipa', 'ips']
+        && data.subjectName is string && data.subjectName.size() >= 1 && data.subjectName.size() <= 60
+        && data.score is number && data.score >= 0 && data.score <= 100
+        && data.correctCount is number && data.correctCount >= 0 && data.correctCount <= 500
+        && data.wrongCount is number && data.wrongCount >= 0 && data.wrongCount <= 500
+        && data.unansweredCount is number && data.unansweredCount >= 0 && data.unansweredCount <= 500
+        && data.totalQuestions is number && data.totalQuestions >= 1 && data.totalQuestions <= 500
+        && data.passed is bool
+        && data.predicate is string && data.predicate.size() >= 1 && data.predicate.size() <= 32
+        && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400
+        && data.violationCount is number && data.violationCount >= 0 && data.violationCount <= 1000
+        && data.autoSubmittedByLock is bool
+        && data.submittedAt is string && data.submittedAt.size() >= 1 && data.submittedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isVerified() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserWorkspaceProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserWorkspaceProfile(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['allowRetake', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'allowRetake',
+            'totalRosterCount',
+            'totalSubmissionsCount',
+            'lastSyncedAt',
+            'updatedAt'
+          ])
+        );
+      allow delete: if false;
+
+      match /roster/{studentId} {
+        allow get: if isValidId(userId) && isValidId(studentId) && isParentOwner(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(studentId)
+          && isOwner(userId)
+          && isValidRosterStudent(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isParentOwnerAfter(userId);
+        allow update: if isValidId(userId)
+          && isValidId(studentId)
+          && isOwner(userId)
+          && isValidRosterStudent(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'nis',
+            'name',
+            'className',
+            'token',
+            'allowedSubject',
+            'sourceType',
+            'sourceLabel',
+            'updatedAt'
+          ])
+          && isParentOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(studentId) && isParentOwner(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /submissions/{submissionId} {
+        allow get: if isValidId(userId) && isValidId(submissionId) && isParentOwner(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(submissionId)
+          && isOwner(userId)
+          && isValidExamResultRecord(incoming())
+          && incoming().submissionId == submissionId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isParentOwnerAfter(userId);
+        // Terminal snapshot: scores and results cannot be mutated after creation
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(submissionId) && isParentOwner(userId) && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

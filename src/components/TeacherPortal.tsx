@@ -1,16 +1,23 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import type { User } from 'firebase/auth';
 import {
   AlertCircle,
   BookOpen,
   CheckCircle2,
+  Cloud,
   Download,
+  ExternalLink,
   Eye,
   FileSpreadsheet,
+  FolderOpen,
   KeyRound,
   Lock,
+  LogOut,
   Plus,
+  RefreshCw,
   Search,
   ShieldAlert,
+  Table2,
   Trash2,
   Upload,
   X,
@@ -23,10 +30,37 @@ import type {
   SubjectMeta,
 } from '../types/exam.ts';
 import { formatDuration } from '../utils/examLogic.ts';
+import {
+  deleteRosterStudentFromFirestore,
+  ensureTeacherWorkspaceProfile,
+  loadTeacherFirestoreState,
+  syncRosterToFirestore,
+  syncSubmissionsToFirestore,
+  updateRetakeSettingInFirestore,
+  type RosterSourceType,
+} from '../utils/firebaseSync.ts';
+import {
+  createGoogleSheetExamReport,
+  uploadExcelReportToDrive,
+} from '../utils/googleWorkspace.ts';
+import { GoogleSignInButton } from './GoogleSignInButton.tsx';
+import {
+  GoogleDrivePickerModal,
+  WorkspaceConfirmModal,
+} from './GoogleWorkspaceModal.tsx';
 
 interface TeacherPortalProps {
   teacherToken: string | null;
   onAuthenticated: (token: string) => void;
+  authReady: boolean;
+  firebaseUser: User | null;
+  workspaceAccessToken: string | null;
+  onConnectGoogle: () => Promise<{
+    user: User;
+    accessToken: string;
+    serverToken?: string;
+  }>;
+  onDisconnectGoogle: () => void;
 }
 
 interface DashboardStats {
@@ -38,9 +72,27 @@ interface DashboardStats {
 
 type TeacherTab = 'results' | 'roster' | 'questions';
 
+type PendingWorkspaceExport =
+  | {
+      kind: 'sheets';
+      title: string;
+      rows: ExamSubmission[];
+    }
+  | {
+      kind: 'drive_xlsx';
+      filename: string;
+      rows: ExamSubmission[];
+      subjectFilter: 'semua' | SubjectId;
+    };
+
 export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   teacherToken,
   onAuthenticated,
+  authReady,
+  firebaseUser,
+  workspaceAccessToken,
+  onConnectGoogle,
+  onDisconnectGoogle,
 }) => {
   const [authStatus, setAuthStatus] = useState<{
     loading: boolean;
@@ -51,6 +103,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   const [confirmPasscodeInput, setConfirmPasscodeInput] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [googleSigningIn, setGoogleSigningIn] = useState(false);
 
   const [activeTab, setActiveTab] = useState<TeacherTab>('results');
   const [loadingDashboard, setLoadingDashboard] = useState(false);
@@ -64,6 +117,14 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     averageScore: 0,
     totalViolations: 0,
   });
+
+  // Firebase & Google Workspace sync state
+  const [syncingFirebase, setSyncingFirebase] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [driveModalOpen, setDriveModalOpen] = useState(false);
+  const [pendingExport, setPendingExport] = useState<PendingWorkspaceExport | null>(null);
+  const [workspaceBusy, setWorkspaceBusy] = useState(false);
+  const [lastSheetUrl, setLastSheetUrl] = useState<string | null>(null);
 
   // Filters & actions
   const [subjectFilter, setSubjectFilter] = useState<'semua' | SubjectId>('semua');
@@ -114,6 +175,99 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     };
   }, []);
 
+  const syncWithFirebaseAccount = useCallback(
+    async (
+      user: User,
+      serverData: {
+        roster: StudentIdentity[];
+        submissions: ExamSubmission[];
+        allowRetake: boolean;
+        isCustomRoster: boolean;
+      },
+      activeServerToken: string
+    ) => {
+      if (!user.emailVerified) return;
+      setSyncingFirebase(true);
+      try {
+        const fsState = await loadTeacherFirestoreState(user.uid);
+
+        let effectiveRoster = serverData.roster;
+        let effectiveAllowRetake = serverData.allowRetake;
+
+        // If server has no custom roster yet but Firebase has saved roster, restore to server
+        if (!serverData.isCustomRoster && fsState.roster.length > 0) {
+          const syncRes = await fetch('/api/teacher/roster/sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${activeServerToken}`,
+            },
+            body: JSON.stringify({ students: fsState.roster, mode: 'replace' }),
+          });
+          if (syncRes.ok) {
+            const syncData = (await syncRes.json()) as { roster: StudentIdentity[] };
+            effectiveRoster = syncData.roster;
+            setRoster(syncData.roster);
+            setIsCustomRoster(true);
+            setStats((prev) => ({ ...prev, totalStudents: syncData.roster.length }));
+          }
+        } else if (serverData.roster.length > 0 && fsState.roster.length === 0) {
+          await syncRosterToFirestore(
+            user,
+            serverData.roster,
+            serverData.isCustomRoster ? 'excel' : 'manual',
+            'Data Awal UjianPintar',
+            false
+          );
+        }
+
+        if (typeof fsState.allowRetake === 'boolean' && !serverData.isCustomRoster) {
+          effectiveAllowRetake = fsState.allowRetake;
+        }
+
+        // Merge archived Firestore submissions with live server submissions
+        const byId = new Map<string, ExamSubmission>();
+        for (const sub of fsState.submissions) {
+          byId.set(sub.id, sub);
+        }
+        for (const sub of serverData.submissions) {
+          byId.set(sub.id, sub);
+        }
+        const mergedSubmissions = Array.from(byId.values()).sort(
+          (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
+        );
+        setSubmissions(mergedSubmissions);
+
+        // Push any new live submissions up to Firebase Firestore
+        await ensureTeacherWorkspaceProfile(user, {
+          allowRetake: effectiveAllowRetake,
+          totalRosterCount: effectiveRoster.length,
+          totalSubmissionsCount: mergedSubmissions.length,
+        });
+        await syncSubmissionsToFirestore(user, serverData.submissions);
+
+        const totalSubmissions = mergedSubmissions.length;
+        const averageScore =
+          totalSubmissions > 0
+            ? Math.round(
+                (mergedSubmissions.reduce((sum, s) => sum + s.score, 0) / totalSubmissions) * 10
+              ) / 10
+            : 0;
+        const totalViolations = mergedSubmissions.reduce((sum, s) => sum + s.violationCount, 0);
+        setStats({
+          totalStudents: effectiveRoster.length,
+          totalSubmissions,
+          averageScore,
+          totalViolations,
+        });
+        setLastSyncedAt(new Date().toISOString());
+      } finally {
+        setSyncingFirebase(false);
+      }
+    },
+    []
+  );
+
   const fetchDashboard = useCallback(async () => {
     if (!teacherToken) return;
     setLoadingDashboard(true);
@@ -140,6 +294,10 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         setAllowRetake(dash.allowRetake);
         setIsCustomRoster(dash.isCustomRoster);
         setStats(dash.stats);
+
+        if (authReady && firebaseUser) {
+          void syncWithFirebaseAccount(firebaseUser, dash, teacherToken);
+        }
       }
       if (qRes.ok) {
         const qData = (await qRes.json()) as {
@@ -151,13 +309,36 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     } finally {
       setLoadingDashboard(false);
     }
-  }, [teacherToken]);
+  }, [teacherToken, authReady, firebaseUser, syncWithFirebaseAccount]);
 
   useEffect(() => {
     if (teacherToken) {
       void fetchDashboard();
     }
   }, [teacherToken, fetchDashboard]);
+
+  async function handleGoogleLoginClick() {
+    setAuthError(null);
+    setStatusMessage(null);
+    setGoogleSigningIn(true);
+    try {
+      const res = await onConnectGoogle();
+      if (res.serverToken) {
+        onAuthenticated(res.serverToken);
+      }
+      setStatusMessage({
+        type: 'success',
+        text: `Terhubung ke akun Google & Firebase (${res.user.email || 'Pengawas'}).`,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Gagal masuk dengan Google. Pastikan pop-up diizinkan.';
+      setAuthError(msg);
+      setStatusMessage({ type: 'error', text: msg });
+    } finally {
+      setGoogleSigningIn(false);
+    }
+  }
 
   async function handleSetupOrLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -245,6 +426,56 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     }
   }
 
+  async function uploadExcelBase64ToServer(
+    filename: string,
+    fileBase64: string,
+    sourceType: RosterSourceType = 'excel'
+  ) {
+    if (!teacherToken) return;
+    const res = await fetch('/api/teacher/roster/upload', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${teacherToken}`,
+      },
+      body: JSON.stringify({
+        filename,
+        fileBase64,
+        mode: uploadMode,
+      }),
+    });
+    const data = (await res.json()) as {
+      importedCount?: number;
+      totalRosterCount?: number;
+      roster?: StudentIdentity[];
+      error?: string;
+    };
+    if (!res.ok || !data.roster) {
+      throw new Error(data.error || 'Gagal mengimpor file Excel.');
+    }
+    setRoster(data.roster);
+    setIsCustomRoster(true);
+    setStats((prev) => ({ ...prev, totalStudents: data.roster!.length }));
+
+    if (firebaseUser && firebaseUser.emailVerified) {
+      await syncRosterToFirestore(
+        firebaseUser,
+        data.roster,
+        sourceType,
+        filename,
+        uploadMode === 'replace'
+      );
+      setLastSyncedAt(new Date().toISOString());
+    }
+
+    setStatusMessage({
+      type: 'success',
+      text: `Berhasil mengimpor ${data.importedCount} data identitas & token siswa dari ${filename}${
+        firebaseUser ? ' dan disinkronkan ke Firebase' : ''
+      }.`,
+    });
+  }
+
   async function handleRosterUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -263,43 +494,61 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       const fileBase64 = btoa(binary);
 
       try {
-        const res = await fetch('/api/teacher/roster/upload', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${teacherToken}`,
-          },
-          body: JSON.stringify({
-            filename: file.name,
-            fileBase64,
-            mode: uploadMode,
-          }),
-        });
-        const data = (await res.json()) as {
-          importedCount?: number;
-          totalRosterCount?: number;
-          roster?: StudentIdentity[];
-          error?: string;
-        };
-        if (!res.ok || !data.roster) {
-          setStatusMessage({
-            type: 'error',
-            text: data.error || 'Gagal mengimpor file Excel.',
-          });
-          return;
-        }
-        setRoster(data.roster);
-        setIsCustomRoster(true);
-        setStats((prev) => ({ ...prev, totalStudents: data.roster!.length }));
+        await uploadExcelBase64ToServer(file.name, fileBase64, 'excel');
+      } catch (err) {
         setStatusMessage({
-          type: 'success',
-          text: `Berhasil mengimpor ${data.importedCount} data identitas & token siswa dari ${file.name}.`,
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Gagal mengunggah file ke server.',
         });
-      } catch {
-        setStatusMessage({ type: 'error', text: 'Gagal mengunggah file ke server.' });
       }
     };
     reader.readAsArrayBuffer(file);
+  }
+
+  async function handleImportGoogleSheetStudents(
+    students: StudentIdentity[],
+    sourceType: 'google_sheets' | 'google_drive',
+    sourceLabel: string,
+    warnings: string[]
+  ) {
+    if (!teacherToken) return;
+    const res = await fetch('/api/teacher/roster/sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${teacherToken}`,
+      },
+      body: JSON.stringify({ students, mode: uploadMode }),
+    });
+    const data = (await res.json()) as {
+      syncedCount?: number;
+      roster?: StudentIdentity[];
+      error?: string;
+    };
+    if (!res.ok || !data.roster) {
+      throw new Error(data.error || 'Gagal menyinkronkan data Google Sheets.');
+    }
+
+    setRoster(data.roster);
+    setIsCustomRoster(true);
+    setStats((prev) => ({ ...prev, totalStudents: data.roster!.length }));
+
+    if (firebaseUser && firebaseUser.emailVerified) {
+      await syncRosterToFirestore(
+        firebaseUser,
+        data.roster,
+        sourceType,
+        sourceLabel,
+        uploadMode === 'replace'
+      );
+      setLastSyncedAt(new Date().toISOString());
+    }
+
+    const warnNote = warnings.length > 0 ? ` (${warnings.length} baris dilewati)` : '';
+    setStatusMessage({
+      type: 'success',
+      text: `Berhasil mengimpor ${data.syncedCount} peserta dari ${sourceLabel} dan menyinkronkan ke Firebase.${warnNote}`,
+    });
   }
 
   async function handleAddStudent(e: React.FormEvent) {
@@ -322,7 +571,11 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           allowedSubject: newAllowedSubject,
         }),
       });
-      const data = (await res.json()) as { roster?: StudentIdentity[]; error?: string };
+      const data = (await res.json()) as {
+        student?: StudentIdentity;
+        roster?: StudentIdentity[];
+        error?: string;
+      };
       if (!res.ok || !data.roster) {
         setStatusMessage({ type: 'error', text: data.error || 'Gagal menyimpan data siswa.' });
         return;
@@ -334,7 +587,24 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       setNewName('');
       setNewClass('');
       setNewToken('');
-      setStatusMessage({ type: 'success', text: 'Data siswa & token berhasil disimpan.' });
+
+      if (firebaseUser && firebaseUser.emailVerified && data.student) {
+        await syncRosterToFirestore(
+          firebaseUser,
+          [data.student],
+          'manual',
+          'Input Manual Pengawas',
+          false
+        );
+        setLastSyncedAt(new Date().toISOString());
+      }
+
+      setStatusMessage({
+        type: 'success',
+        text: firebaseUser
+          ? 'Data siswa & token tersimpan dan disinkronkan ke Firebase.'
+          : 'Data siswa & token berhasil disimpan.',
+      });
     } catch {
       setStatusMessage({ type: 'error', text: 'Gagal terhubung ke server.' });
     }
@@ -350,6 +620,10 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       const data = (await res.json()) as { roster: StudentIdentity[] };
       setRoster(data.roster);
       setStats((prev) => ({ ...prev, totalStudents: data.roster.length }));
+      if (firebaseUser && firebaseUser.emailVerified) {
+        await deleteRosterStudentFromFirestore(firebaseUser.uid, nis);
+        setLastSyncedAt(new Date().toISOString());
+      }
     }
   }
 
@@ -366,6 +640,141 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     });
     if (res.ok) {
       setAllowRetake(next);
+      if (firebaseUser && firebaseUser.emailVerified) {
+        await updateRetakeSettingInFirestore(firebaseUser, next);
+      }
+    }
+  }
+
+  async function handleManualFirebaseSync() {
+    if (!firebaseUser || !teacherToken) return;
+    setStatusMessage(null);
+    setSyncingFirebase(true);
+    try {
+      await ensureTeacherWorkspaceProfile(firebaseUser, {
+        allowRetake,
+        totalRosterCount: roster.length,
+        totalSubmissionsCount: submissions.length,
+      });
+      await syncRosterToFirestore(
+        firebaseUser,
+        roster,
+        isCustomRoster ? 'excel' : 'manual',
+        'Sinkronisasi Portal Pengawas',
+        true
+      );
+      await syncSubmissionsToFirestore(firebaseUser, submissions);
+      setLastSyncedAt(new Date().toISOString());
+      setStatusMessage({
+        type: 'success',
+        text: 'Seluruh daftar token & hasil nilai berhasil disinkronkan ke Firebase Firestore.',
+      });
+    } catch (err) {
+      setStatusMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menyinkronkan ke Firebase.',
+      });
+    } finally {
+      setSyncingFirebase(false);
+    }
+  }
+
+  async function handleOpenGoogleAction(
+    action: 'picker' | 'export_sheets' | 'export_drive_xlsx',
+    filteredRows: ExamSubmission[]
+  ) {
+    setStatusMessage(null);
+    let token = workspaceAccessToken;
+    if (!token) {
+      try {
+        const res = await onConnectGoogle();
+        token = res.accessToken;
+      } catch (err) {
+        setStatusMessage({
+          type: 'error',
+          text:
+            err instanceof Error
+              ? err.message
+              : 'Hubungkan akun Google Anda terlebih dahulu untuk mengakses Drive & Sheets.',
+        });
+        return;
+      }
+    }
+
+    if (action === 'picker') {
+      setDriveModalOpen(true);
+      return;
+    }
+
+    const suffix = subjectFilter === 'semua' ? 'Semua_Mapel' : subjectFilter.toUpperCase();
+    const dateStamp = new Date().toISOString().slice(0, 10);
+
+    if (action === 'export_sheets') {
+      setPendingExport({
+        kind: 'sheets',
+        title: `Laporan Nilai UjianPintar (${suffix}) - ${dateStamp}`,
+        rows: filteredRows,
+      });
+      return;
+    }
+
+    setPendingExport({
+      kind: 'drive_xlsx',
+      filename: `Laporan_Hasil_Ujian_${suffix}_${dateStamp}.xlsx`,
+      rows: filteredRows,
+      subjectFilter,
+    });
+  }
+
+  async function handleConfirmWorkspaceExport() {
+    if (!pendingExport || !workspaceAccessToken || !teacherToken) return;
+    setWorkspaceBusy(true);
+    setStatusMessage(null);
+
+    try {
+      if (pendingExport.kind === 'sheets') {
+        const created = await createGoogleSheetExamReport(
+          workspaceAccessToken,
+          pendingExport.title,
+          pendingExport.rows
+        );
+        setLastSheetUrl(created.spreadsheetUrl);
+        setStatusMessage({
+          type: 'success',
+          text: `Google Sheets "${pendingExport.title}" berhasil dibuat di akun Google Anda.`,
+        });
+      } else {
+        const res = await fetch(
+          `/api/teacher/results/export?subject=${pendingExport.subjectFilter}`,
+          {
+            headers: { Authorization: `Bearer ${teacherToken}` },
+          }
+        );
+        if (!res.ok) {
+          throw new Error('Gagal membuat berkas Excel di server.');
+        }
+        const blob = await res.blob();
+        const uploaded = await uploadExcelReportToDrive(
+          workspaceAccessToken,
+          pendingExport.filename,
+          blob
+        );
+        if (uploaded.webViewLink) {
+          setLastSheetUrl(uploaded.webViewLink);
+        }
+        setStatusMessage({
+          type: 'success',
+          text: `Berkas "${uploaded.name}" berhasil disimpan ke Google Drive Anda.`,
+        });
+      }
+      setPendingExport(null);
+    } catch (err) {
+      setStatusMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menyimpan laporan ke akun Google.',
+      });
+    } finally {
+      setWorkspaceBusy(false);
     }
   }
 
@@ -387,15 +796,36 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                   : 'Atur Kode Sandi Pengawas'}
               </h1>
               <p className="text-xs text-slate-500">
-                {authStatus.hasPasscode
-                  ? 'Kelola data Excel token siswa dan unduh laporan hasil nilai.'
-                  : 'Pengaturan awal satu kali untuk mengamankan dashboard pengawas & guru.'}
+                Hubungkan akun Google (Drive/Sheets &amp; Firebase) atau masuk dengan kode sandi.
               </p>
             </div>
           </div>
 
+          <div className="mt-6 space-y-3">
+            <GoogleSignInButton
+              onClick={() => void handleGoogleLoginClick()}
+              disabled={googleSigningIn}
+              label={googleSigningIn ? 'Menghubungkan Google...' : 'Sign in with Google'}
+            />
+            <p className="text-[11px] leading-relaxed text-slate-500 text-center">
+              Masuk dengan Google untuk menyinkronkan data ke Firebase Firestore serta membaca &amp;
+              menyimpan Excel/Sheets di Google Drive Anda.
+            </p>
+          </div>
+
+          <div className="relative my-6">
+            <div className="absolute inset-0 flex items-center" aria-hidden="true">
+              <div className="w-full border-t border-slate-200" />
+            </div>
+            <div className="relative flex justify-center text-xs">
+              <span className="bg-white px-2.5 text-slate-400">
+                atau gunakan kode sandi lokal
+              </span>
+            </div>
+          </div>
+
           {!authStatus.loading && (
-            <form onSubmit={handleSetupOrLogin} className="mt-6 space-y-4">
+            <form onSubmit={handleSetupOrLogin} className="space-y-4">
               <div>
                 <label
                   htmlFor="proctor-passcode"
@@ -494,39 +924,60 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     <main className="mx-auto max-w-6xl px-4 py-8 sm:px-6">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-6">
         <div>
-          <p className="text-xs font-semibold text-blue-700">
-            Dashboard Pengawas &amp; Guru
-          </p>
+          <p className="text-xs font-semibold text-blue-700">Dashboard Pengawas &amp; Guru</p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl">
             Rekap Nilai, Token Excel &amp; Bank Soal
           </h1>
         </div>
 
-        <button
-          type="button"
-          disabled={exporting}
-          onClick={() =>
-            void handleDownloadFile(
-              `/api/teacher/results/export?subject=${subjectFilter}`,
-              'Laporan_Hasil_Ujian.xlsx'
-            )
-          }
-          className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
-        >
-          <Download className="h-4 w-4" />
-          <span>{exporting ? 'Menyiapkan Excel...' : 'Unduh Laporan Excel (.xlsx)'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={() =>
+              void handleDownloadFile(
+                `/api/teacher/results/export?subject=${subjectFilter}`,
+                'Laporan_Hasil_Ujian.xlsx'
+              )
+            }
+            className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-emerald-700 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors"
+          >
+            <Download className="h-4 w-4" />
+            <span>{exporting ? 'Menyiapkan...' : 'Unduh Excel (.xlsx)'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleOpenGoogleAction('export_sheets', filteredSubmissions)}
+            className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors"
+          >
+            <Table2 className="h-4 w-4 text-emerald-700" />
+            <span>Ekspor ke Google Sheets</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleOpenGoogleAction('export_drive_xlsx', filteredSubmissions)}
+            className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors"
+          >
+            <Cloud className="h-4 w-4 text-blue-700" />
+            <span>Simpan .xlsx ke Drive</span>
+          </button>
+        </div>
       </div>
 
       {/* 4-Column KPI Strip */}
-      <section className="mt-6 grid grid-cols-2 gap-4 lg:grid-cols-4" aria-label="Ringkasan statistik ujian">
+      <section
+        className="mt-6 grid grid-cols-2 gap-4 lg:grid-cols-4"
+        aria-label="Ringkasan statistik ujian"
+      >
         <div className="rounded-xl border border-slate-200 bg-white p-4">
           <p className="text-xs font-medium text-slate-500">Peserta Terdaftar</p>
           <p className="mt-1 font-mono text-2xl font-bold text-slate-950 tabular-nums">
             {stats.totalStudents}
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            {isCustomRoster ? 'Data Excel aktif' : 'Data bawaan awal'}
+            {isCustomRoster ? 'Data Excel / Sheets aktif' : 'Data bawaan awal'}
           </p>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -549,6 +1000,89 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
             {stats.totalViolations}
           </p>
           <p className="mt-1 text-xs text-slate-500">Log pengunci layar</p>
+        </div>
+      </section>
+
+      {/* Firebase & Google Drive / Sheets Account Connection Card */}
+      <section
+        aria-label="Koneksi Firebase dan Google Sheets"
+        className="mt-5 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white px-5 py-4"
+      >
+        <div className="flex items-start gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-slate-50">
+            <Cloud className="h-4 w-4 text-blue-700" />
+          </div>
+          <div>
+            <h2 className="text-xs font-bold text-slate-950">
+              Sinkronisasi Akun Google (Drive / Sheets) &amp; Firebase Firestore
+            </h2>
+            {firebaseUser ? (
+              <p className="mt-0.5 text-xs text-slate-600">
+                Terhubung sebagai{' '}
+                <strong className="font-semibold text-slate-900">{firebaseUser.email}</strong>
+                {workspaceAccessToken
+                  ? ' · Akses Google Drive & Sheets aktif'
+                  : ' · Klik Hubungkan Drive untuk membaca/menyimpan file'}
+                {lastSyncedAt
+                  ? ` · Terakhir sinkron ${new Date(lastSyncedAt).toLocaleTimeString('id-ID')}`
+                  : ''}
+              </p>
+            ) : (
+              <p className="mt-0.5 text-xs text-slate-600">
+                Masuk dengan Google untuk menyinkronkan data token &amp; nilai ke Firebase serta
+                mengimpor/ekspor langsung ke Google Sheets &amp; Drive Anda.
+              </p>
+            )}
+            {lastSheetUrl && (
+              <a
+                href={lastSheetUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="mt-1 inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:underline"
+              >
+                <span>Buka berkas hasil terakhir di Google</span>
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {!firebaseUser || !workspaceAccessToken ? (
+            <div className="w-56">
+              <GoogleSignInButton
+                onClick={() => void handleGoogleLoginClick()}
+                disabled={googleSigningIn}
+                label={
+                  googleSigningIn
+                    ? 'Menghubungkan...'
+                    : firebaseUser
+                    ? 'Hubungkan Drive & Sheets'
+                    : 'Sign in with Google'
+                }
+              />
+            </div>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={syncingFirebase}
+                onClick={() => void handleManualFirebaseSync()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncingFirebase ? 'animate-spin' : ''}`} />
+                <span>{syncingFirebase ? 'Menyinkronkan...' : 'Sinkronkan Firebase'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onDisconnectGoogle}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Putus Google</span>
+              </button>
+            </>
+          )}
         </div>
       </section>
 
@@ -663,7 +1197,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                   key={item.id}
                   type="button"
                   onClick={() => setSubjectFilter(item.id)}
-                  className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold ${
                     subjectFilter === item.id
                       ? 'bg-white text-slate-950 shadow-xs'
                       : 'text-slate-600 hover:text-slate-950'
@@ -768,17 +1302,17 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       {activeTab === 'roster' && (
         <section className="mt-6 space-y-6">
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            {/* Upload Excel Card */}
+            {/* Upload Excel / Google Drive Card */}
             <div className="lg:col-span-6 rounded-xl border border-slate-200 bg-white p-5">
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <h2 className="text-sm font-bold text-slate-950">
-                    Impor Data Identitas &amp; Token Siswa (Excel)
+                    Impor Data Identitas &amp; Token (Excel / Google Sheets)
                   </h2>
                   <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                    Unggah berkas <code className="font-mono">.xlsx</code> atau{' '}
-                    <code className="font-mono">.csv</code> dengan kolom: NIS, Nama Lengkap, Kelas,
-                    Token, dan Mata Pelajaran.
+                    Ambil langsung dari Google Drive / Google Sheets akun Anda, atau unggah berkas{' '}
+                    <code className="font-mono">.xlsx</code> / <code className="font-mono">.csv</code>{' '}
+                    berkolom NIS, Nama Lengkap, Kelas, Token, dan Mata Pelajaran.
                   </p>
                 </div>
                 <FileSpreadsheet className="h-5 w-5 text-emerald-700 shrink-0" />
@@ -798,10 +1332,19 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                 </label>
               </div>
 
-              <div className="mt-4 flex flex-wrap items-center gap-3">
-                <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 transition-colors">
+              <div className="mt-4 flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => void handleOpenGoogleAction('picker', filteredSubmissions)}
+                  className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 transition-colors"
+                >
+                  <FolderOpen className="h-4 w-4" />
+                  <span>Ambil dari Google Drive / Sheets</span>
+                </button>
+
+                <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors">
                   <Upload className="h-4 w-4" />
-                  <span>Pilih &amp; Unggah Excel (.xlsx / .csv)</span>
+                  <span>Unggah Excel Lokal</span>
                   <input
                     type="file"
                     accept=".xlsx,.csv"
@@ -818,10 +1361,10 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                       'Template_Identitas_Token_Siswa.xlsx'
                     )
                   }
-                  className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
                 >
                   <Download className="h-4 w-4" />
-                  <span>Unduh Template Excel</span>
+                  <span>Template .xlsx</span>
                 </button>
               </div>
             </div>
@@ -957,7 +1500,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                   key={sub.id}
                   type="button"
                   onClick={() => setBankSubject(sub.id)}
-                  className={`whitespace-nowrap rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                  className={`whitespace-nowrap rounded-md px-3.5 py-1.5 text-xs font-semibold ${
                     bankSubject === sub.id
                       ? 'bg-white text-slate-950 shadow-xs'
                       : 'text-slate-600 hover:text-slate-950'
@@ -1064,27 +1607,77 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
             <div className="mt-5">
               <h3 className="text-sm font-bold text-slate-900">Ringkasan Jawaban</h3>
-              <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-5">
-                {selectedSubmission.review.map((r) => (
-                  <div
-                    key={r.questionId}
-                    className={`rounded-lg border px-2.5 py-2 text-center font-mono text-xs ${
-                      r.isCorrect
-                        ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                        : 'border-red-200 bg-red-50 text-red-900'
-                    }`}
-                  >
-                    <div className="font-bold">#{r.number}</div>
-                    <div>
-                      {r.studentAnswer || '-'} / {r.correctAnswer}
+              {selectedSubmission.review.length === 0 ? (
+                <p className="mt-2 text-xs text-slate-500">
+                  Ringkasan arsip Firebase tersimpan tanpa detail butir soal.
+                </p>
+              ) : (
+                <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-5">
+                  {selectedSubmission.review.map((r) => (
+                    <div
+                      key={r.questionId}
+                      className={`rounded-lg border px-2.5 py-2 text-center font-mono text-xs ${
+                        r.isCorrect
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                          : 'border-red-200 bg-red-50 text-red-900'
+                      }`}
+                    >
+                      <div className="font-bold">#{r.number}</div>
+                      <div>
+                        {r.studentAnswer || '-'} / {r.correctAnswer}
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>
       )}
+
+      {/* Google Drive / Sheets Picker Modal */}
+      <GoogleDrivePickerModal
+        open={driveModalOpen}
+        accessToken={workspaceAccessToken}
+        uploadMode={uploadMode}
+        onChangeUploadMode={setUploadMode}
+        onClose={() => setDriveModalOpen(false)}
+        onImportStudents={handleImportGoogleSheetStudents}
+        onImportExcelBase64={(filename, b64) =>
+          uploadExcelBase64ToServer(filename, b64, 'google_drive')
+        }
+        onRequireReauth={() => void handleGoogleLoginClick()}
+      />
+
+      {/* Explicit Confirmation Modal before ANY Google Workspace write/create */}
+      <WorkspaceConfirmModal
+        open={Boolean(pendingExport)}
+        title={
+          pendingExport?.kind === 'sheets'
+            ? 'Konfirmasi Buat Google Sheets Baru'
+            : 'Konfirmasi Simpan Excel (.xlsx) ke Google Drive'
+        }
+        description={
+          pendingExport?.kind === 'sheets'
+            ? 'Aplikasi akan membuat spreadsheet baru di Google Sheets Anda berisi tab Rekap Nilai Ujian, Log Anti-Kecurangan, dan Analisis Jawaban.'
+            : 'Aplikasi akan mengunggah berkas Excel (.xlsx) hasil ujian ke Google Drive akun Anda.'
+        }
+        targetName={
+          pendingExport?.kind === 'sheets'
+            ? pendingExport.title
+            : pendingExport?.filename || ''
+        }
+        accountEmail={firebaseUser?.email || 'Akun Google Anda'}
+        itemCount={pendingExport?.rows.length || 0}
+        confirmLabel={
+          pendingExport?.kind === 'sheets'
+            ? 'Konfirmasi & Buat Google Sheets'
+            : 'Konfirmasi & Simpan ke Drive'
+        }
+        busy={workspaceBusy}
+        onCancel={() => setPendingExport(null)}
+        onConfirm={() => void handleConfirmWorkspaceExport()}
+      />
     </main>
   );
 };
