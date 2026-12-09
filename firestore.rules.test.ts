@@ -78,4 +78,7 @@ test('CustomQuestion blueprint and rules support edited and deleted built-in que
   assert.ok(qEntity.properties.sourceType.enum?.includes('builtin'));
   assert.ok(qEntity.properties.sourceType.enum?.includes('builtin_deleted'));
   assert.match(rulesSource, /'builtin_deleted'/);
+  const nullGuards = rulesSource.match(/resource == null \|\| existing\(\)\.ownerId == request\.auth\.uid/g) || [];
+  assert.ok(nullGuards.length >= 7, 'Expected resource == null guard on user doc and all subcollection get/delete rules');
 });
+

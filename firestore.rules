@@ -271,7 +271,7 @@ service cloud.firestore {
       allow delete: if false;
 
       match /roster/{studentId} {
-        allow get: if isValidId(userId) && isValidId(studentId) && isParentOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(studentId) && isParentOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
         allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
         allow create: if isValidId(userId)
           && isValidId(studentId)
@@ -298,11 +298,11 @@ service cloud.firestore {
             'updatedAt'
           ])
           && isParentOwner(userId);
-        allow delete: if isValidId(userId) && isValidId(studentId) && isParentOwner(userId) && existing().ownerId == request.auth.uid;
+        allow delete: if isValidId(userId) && isValidId(studentId) && isParentOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
       }
 
       match /submissions/{submissionId} {
-        allow get: if isValidId(userId) && isValidId(submissionId) && isParentOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(submissionId) && isParentOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
         allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
         allow create: if isValidId(userId)
           && isValidId(submissionId)
@@ -314,11 +314,11 @@ service cloud.firestore {
           && isParentOwnerAfter(userId);
         // Terminal snapshot: scores and results cannot be mutated after creation
         allow update: if false;
-        allow delete: if isValidId(userId) && isValidId(submissionId) && isParentOwner(userId) && existing().ownerId == request.auth.uid;
+        allow delete: if isValidId(userId) && isValidId(submissionId) && isParentOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
       }
 
       match /questions/{questionId} {
-        allow get: if isValidId(userId) && isValidId(questionId) && isParentOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(questionId) && isParentOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
         allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
         allow create: if isValidId(userId)
           && isValidId(questionId)
@@ -350,7 +350,7 @@ service cloud.firestore {
             'updatedAt'
           ])
           && isParentOwner(userId);
-        allow delete: if isValidId(userId) && isValidId(questionId) && isParentOwner(userId) && existing().ownerId == request.auth.uid;
+        allow delete: if isValidId(userId) && isValidId(questionId) && isParentOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
       }
     }
   }
