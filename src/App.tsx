@@ -58,28 +58,52 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  const exchangeFirebaseTokenForTeacherSession = useCallback(async (user: User): Promise<string> => {
-    const idToken = await user.getIdToken();
-    const res = await fetch('/api/teacher/google-login', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${idToken}` },
-    });
+  const exchangeFirebaseTokenForTeacherSession = useCallback(
+    async (user: User, forceRefresh = false): Promise<string> => {
+      const requestSession = async (refresh: boolean) => {
+        const idToken = await user.getIdToken(refresh);
+        return fetch('/api/teacher/google-login', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+      };
 
-    const data = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
-    if (!res.ok || !data.token) {
-      throw new Error(data.error || 'Gagal memverifikasi akun Google ke server Portal Pengawas.');
-    }
-    setTeacherToken(data.token);
-    setGoogleAuthError(null);
-    return data.token;
-  }, []);
+      let res = await requestSession(forceRefresh);
+      if (res.status === 401 && !forceRefresh) {
+        res = await requestSession(true);
+      }
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        if (res.status === 404) {
+          throw new Error(
+            'Endpoint server /api/teacher/google-login tidak ditemukan (HTTP 404). Pastikan aplikasi di-deploy ulang dengan dukungan serverless API (/api).'
+          );
+        }
+        throw new Error(
+          `Server Portal Pengawas mengembalikan respons tidak valid (HTTP ${res.status}). Silakan muat ulang atau deploy ulang aplikasi.`
+        );
+      }
+
+      const data = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
+      if (!res.ok || !data.token) {
+        throw new Error(
+          data.error || 'Gagal memverifikasi akun Google ke server Portal Pengawas.'
+        );
+      }
+      setTeacherToken(data.token);
+      setGoogleAuthError(null);
+      return data.token;
+    },
+    []
+  );
 
   // Automatically restore Portal Pengawas session when Firebase Auth session is already active
   useEffect(() => {
     if (!authReady || !firebaseUser || teacherToken || manualLoggedOutRef.current) return;
     let active = true;
     setAutoLoginBusy(true);
-    exchangeFirebaseTokenForTeacherSession(firebaseUser)
+    exchangeFirebaseTokenForTeacherSession(firebaseUser, false)
       .catch((err) => {
         if (active) {
           setGoogleAuthError(
@@ -106,7 +130,7 @@ export default function App() {
     setFirebaseUser(user);
     setWorkspaceAccessToken(accessToken);
 
-    const serverToken = await exchangeFirebaseTokenForTeacherSession(user);
+    const serverToken = await exchangeFirebaseTokenForTeacherSession(user, false);
     return { user, accessToken, serverToken };
   }, [exchangeFirebaseTokenForTeacherSession]);
 
@@ -119,7 +143,7 @@ export default function App() {
     }
     manualLoggedOutRef.current = false;
     setGoogleAuthError(null);
-    const serverToken = await exchangeFirebaseTokenForTeacherSession(firebaseUser);
+    const serverToken = await exchangeFirebaseTokenForTeacherSession(firebaseUser, true);
     return { user: firebaseUser, serverToken };
   }, [firebaseUser, exchangeFirebaseTokenForTeacherSession]);
 

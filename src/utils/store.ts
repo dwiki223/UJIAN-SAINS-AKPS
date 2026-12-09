@@ -79,8 +79,15 @@ const SEED_ROSTER: StudentIdentity[] = [
   },
 ];
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
+const IS_SERVERLESS = Boolean(
+  process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION
+);
+const DATA_DIR = IS_SERVERLESS
+  ? path.join('/tmp', 'ujianpintar-data')
+  : path.resolve(process.cwd(), '.data');
 const STORE_PATH = path.join(DATA_DIR, 'exam-store.json');
+
+let memoryStoreFallback: ExamStoreData | null = null;
 
 function createDefaultStore(): ExamStoreData {
   return {
@@ -96,9 +103,16 @@ function createDefaultStore(): ExamStoreData {
   };
 }
 
+export function getStoreDataDir(): string {
+  return DATA_DIR;
+}
+
 export function loadStore(): ExamStoreData {
   try {
     if (!fs.existsSync(STORE_PATH)) {
+      if (memoryStoreFallback) {
+        return memoryStoreFallback;
+      }
       const initial = createDefaultStore();
       saveStore(initial);
       return initial;
@@ -134,8 +148,13 @@ export function loadStore(): ExamStoreData {
 }
 
 export function saveStore(data: ExamStoreData): void {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmpPath = `${STORE_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmpPath, STORE_PATH);
+  memoryStoreFallback = data;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmpPath = `${STORE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmpPath, STORE_PATH);
+  } catch {
+    // Keep memoryStoreFallback updated when disk is read-only
+  }
 }
