@@ -1,0 +1,125 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { ExamSubmission, StudentIdentity, ViolationEvent } from '../types/exam.ts';
+
+export interface PasscodeRecord {
+  salt: string;
+  hash: string;
+  createdAt: string;
+}
+
+export interface ExamStoreData {
+  roster: StudentIdentity[];
+  isCustomRoster: boolean;
+  allowRetake: boolean;
+  passcodeRecord: PasscodeRecord | null;
+  submissions: ExamSubmission[];
+  activeViolations: Record<string, ViolationEvent[]>;
+}
+
+const SEED_ROSTER: StudentIdentity[] = [
+  {
+    nis: '2026001',
+    name: 'Ahmad Fauzan',
+    className: '8A',
+    token: 'UJIAN-8A01',
+    allowedSubject: 'semua',
+  },
+  {
+    nis: '2026002',
+    name: 'Siti Nurhaliza',
+    className: '8A',
+    token: 'UJIAN-8A02',
+    allowedSubject: 'semua',
+  },
+  {
+    nis: '2026003',
+    name: 'Budi Santoso',
+    className: '8B',
+    token: 'UJIAN-8B03',
+    allowedSubject: 'semua',
+  },
+  {
+    nis: '2026004',
+    name: 'Dewi Lestari',
+    className: '8B',
+    token: 'UJIAN-8B04',
+    allowedSubject: 'semua',
+  },
+  {
+    nis: '2026005',
+    name: 'Dimas Pratama',
+    className: '9A',
+    token: 'UJIAN-9A05',
+    allowedSubject: 'semua',
+  },
+  {
+    nis: '2026006',
+    name: 'Putri Ayu Wulandari',
+    className: '9A',
+    token: 'UJIAN-9A06',
+    allowedSubject: 'semua',
+  },
+  {
+    nis: '2026007',
+    name: 'Rafi Akbar',
+    className: '9B',
+    token: 'MTK-9B07',
+    allowedSubject: 'matematika',
+  },
+  {
+    nis: '2026008',
+    name: 'Nadia Kusuma',
+    className: '9C',
+    token: 'IPA-9C08',
+    allowedSubject: 'ipa',
+  },
+];
+
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const STORE_PATH = path.join(DATA_DIR, 'exam-store.json');
+
+function createDefaultStore(): ExamStoreData {
+  return {
+    roster: [...SEED_ROSTER],
+    isCustomRoster: false,
+    allowRetake: true,
+    passcodeRecord: null,
+    submissions: [],
+    activeViolations: {},
+  };
+}
+
+export function loadStore(): ExamStoreData {
+  try {
+    if (!fs.existsSync(STORE_PATH)) {
+      const initial = createDefaultStore();
+      saveStore(initial);
+      return initial;
+    }
+    const raw = fs.readFileSync(STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<ExamStoreData>;
+    return {
+      roster: Array.isArray(parsed.roster) ? parsed.roster : [...SEED_ROSTER],
+      isCustomRoster: Boolean(parsed.isCustomRoster),
+      allowRetake: typeof parsed.allowRetake === 'boolean' ? parsed.allowRetake : true,
+      passcodeRecord: parsed.passcodeRecord ?? null,
+      submissions: Array.isArray(parsed.submissions) ? parsed.submissions : [],
+      activeViolations:
+        parsed.activeViolations && typeof parsed.activeViolations === 'object'
+          ? parsed.activeViolations
+          : {},
+    };
+  } catch {
+    const fallback = createDefaultStore();
+    saveStore(fallback);
+    return fallback;
+  }
+}
+
+export function saveStore(data: ExamStoreData): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmpPath = `${STORE_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, STORE_PATH);
+}

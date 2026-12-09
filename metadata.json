@@ -1,0 +1,8 @@
+{
+  "name": "UjianPintar SMP — Portal Ujian Online & Penilaian Otomatis",
+  "description": "Aplikasi ujian online pilihan ganda berbasis web dengan pengunci layar anti-kecurangan, verifikasi token identitas siswa dari Excel, serta ekspor laporan nilai Excel untuk Matematika, IPA, dan IPS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
