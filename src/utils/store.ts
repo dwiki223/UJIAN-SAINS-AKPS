@@ -16,6 +16,8 @@ export interface ExamStoreData {
   submissions: ExamSubmission[];
   activeViolations: Record<string, ViolationEvent[]>;
   customQuestions: Question[];
+  editedBuiltinQuestions: Record<string, Question>;
+  deletedBuiltinIds: string[];
 }
 
 const SEED_ROSTER: StudentIdentity[] = [
@@ -89,6 +91,8 @@ function createDefaultStore(): ExamStoreData {
     submissions: [],
     activeViolations: {},
     customQuestions: [],
+    editedBuiltinQuestions: {},
+    deletedBuiltinIds: [],
   };
 }
 
@@ -112,6 +116,15 @@ export function loadStore(): ExamStoreData {
           ? parsed.activeViolations
           : {},
       customQuestions: Array.isArray(parsed.customQuestions) ? parsed.customQuestions : [],
+      editedBuiltinQuestions:
+        parsed.editedBuiltinQuestions &&
+        typeof parsed.editedBuiltinQuestions === 'object' &&
+        !Array.isArray(parsed.editedBuiltinQuestions)
+          ? parsed.editedBuiltinQuestions
+          : {},
+      deletedBuiltinIds: Array.isArray(parsed.deletedBuiltinIds)
+        ? parsed.deletedBuiltinIds.filter((id): id is string => typeof id === 'string')
+        : [],
     };
   } catch {
     const fallback = createDefaultStore();

@@ -39,7 +39,7 @@ import {
   deleteRosterStudentFromFirestore,
   ensureTeacherWorkspaceProfile,
   loadTeacherFirestoreState,
-  syncCustomQuestionsToFirestore,
+  syncQuestionBankStateToFirestore,
   syncRosterToFirestore,
   syncSubmissionsToFirestore,
   updateRetakeSettingInFirestore,
@@ -172,6 +172,8 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   const [bankData, setBankData] = useState<{
     subjects: SubjectMeta[];
     questions: Record<SubjectId, Question[]>;
+    editedBuiltinQuestions: Record<string, Question>;
+    deletedBuiltinIds: string[];
   } | null>(null);
 
   useEffect(() => {
@@ -210,7 +212,11 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         allowRetake: boolean;
         isCustomRoster: boolean;
       },
-      serverQuestions: Record<SubjectId, Question[]> | null,
+      serverBankState: {
+        questions: Record<SubjectId, Question[]>;
+        editedBuiltinQuestions: Record<string, Question>;
+        deletedBuiltinIds: string[];
+      } | null,
       activeServerToken: string
     ) => {
       if (!user.emailVerified) {
@@ -257,37 +263,61 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           effectiveAllowRetake = fsState.allowRetake;
         }
 
-        // Sync custom questions bi-directionally between Firestore and server store
-        if (fsState.customQuestions.length > 0) {
+        // Sync custom, edited built-in, and deleted built-in questions bi-directionally between Firestore and server store
+        const hasCloudQuestionMutations =
+          fsState.customQuestions.length > 0 ||
+          Object.keys(fsState.editedBuiltinQuestions).length > 0 ||
+          fsState.deletedBuiltinIds.length > 0;
+
+        if (hasCloudQuestionMutations) {
           const qSyncRes = await fetch('/api/teacher/questions/sync', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${activeServerToken}`,
             },
-            body: JSON.stringify({ questions: fsState.customQuestions }),
+            body: JSON.stringify({
+              questions: fsState.customQuestions,
+              editedBuiltinQuestions: fsState.editedBuiltinQuestions,
+              deletedBuiltinIds: fsState.deletedBuiltinIds,
+            }),
           });
           if (qSyncRes.ok) {
             const qSyncData = (await qSyncRes.json()) as {
               importedCount: number;
               subjects: SubjectMeta[];
               questions: Record<SubjectId, Question[]>;
+              editedBuiltinQuestions?: Record<string, Question>;
+              deletedBuiltinIds?: string[];
             };
-            setBankData({ subjects: qSyncData.subjects, questions: qSyncData.questions });
+            setBankData({
+              subjects: qSyncData.subjects,
+              questions: qSyncData.questions,
+              editedBuiltinQuestions: qSyncData.editedBuiltinQuestions || {},
+              deletedBuiltinIds: qSyncData.deletedBuiltinIds || [],
+            });
             if (qSyncData.importedCount > 0) {
               onQuestionsChanged();
             }
           }
         }
 
-        if (serverQuestions) {
-          const serverCustomQuestions = Object.values(serverQuestions)
+        if (serverBankState) {
+          const serverCustomQuestions = Object.values(serverBankState.questions)
             .flat()
             .filter((q) => q.sourceType && q.sourceType !== 'builtin');
-          if (serverCustomQuestions.length > 0) {
-            await syncCustomQuestionsToFirestore(
+          if (
+            serverCustomQuestions.length > 0 ||
+            Object.keys(serverBankState.editedBuiltinQuestions).length > 0 ||
+            serverBankState.deletedBuiltinIds.length > 0
+          ) {
+            await syncQuestionBankStateToFirestore(
               user,
-              serverCustomQuestions,
+              {
+                customQuestions: serverCustomQuestions,
+                editedBuiltinQuestions: serverBankState.editedBuiltinQuestions,
+                deletedBuiltinIds: serverBankState.deletedBuiltinIds,
+              },
               effectiveAllowRetake
             );
           }
@@ -353,14 +383,31 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         }),
       ]);
 
-      let loadedQuestions: Record<SubjectId, Question[]> | null = null;
+      let loadedBankState: {
+        questions: Record<SubjectId, Question[]>;
+        editedBuiltinQuestions: Record<string, Question>;
+        deletedBuiltinIds: string[];
+      } | null = null;
       if (qRes.ok) {
         const qData = (await qRes.json()) as {
           subjects: SubjectMeta[];
           questions: Record<SubjectId, Question[]>;
+          editedBuiltinQuestions?: Record<string, Question>;
+          deletedBuiltinIds?: string[];
         };
-        setBankData(qData);
-        loadedQuestions = qData.questions;
+        const editedMap = qData.editedBuiltinQuestions || {};
+        const deletedIds = qData.deletedBuiltinIds || [];
+        setBankData({
+          subjects: qData.subjects,
+          questions: qData.questions,
+          editedBuiltinQuestions: editedMap,
+          deletedBuiltinIds: deletedIds,
+        });
+        loadedBankState = {
+          questions: qData.questions,
+          editedBuiltinQuestions: editedMap,
+          deletedBuiltinIds: deletedIds,
+        };
       }
 
       if (dashRes.ok) {
@@ -378,7 +425,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         setStats(dash.stats);
 
         if (authReady && firebaseUser) {
-          void syncWithFirebaseAccount(firebaseUser, dash, loadedQuestions, teacherToken);
+          void syncWithFirebaseAccount(firebaseUser, dash, loadedBankState, teacherToken);
         }
       }
     } finally {
@@ -794,14 +841,20 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         const customQs = Object.values(bankData.questions)
           .flat()
           .filter((q) => q.sourceType && q.sourceType !== 'builtin');
-        if (customQs.length > 0) {
-          await syncCustomQuestionsToFirestore(firebaseUser, customQs, allowRetake);
-        }
+        await syncQuestionBankStateToFirestore(
+          firebaseUser,
+          {
+            customQuestions: customQs,
+            editedBuiltinQuestions: bankData.editedBuiltinQuestions,
+            deletedBuiltinIds: bankData.deletedBuiltinIds,
+          },
+          allowRetake
+        );
       }
       setLastSyncedAt(new Date().toISOString());
       setStatusMessage({
         type: 'success',
-        text: 'Seluruh daftar token, soal tambahan & hasil nilai berhasil disinkronkan ke Firebase Firestore.',
+        text: 'Seluruh daftar token, perubahan bank soal & hasil nilai berhasil disinkronkan ke Firebase Firestore.',
       });
     } catch (err) {
       const msg = formatFirestoreErrorMessage(err);
@@ -1702,8 +1755,21 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           allowRetake={allowRetake}
           subjects={bankData.subjects}
           questions={bankData.questions}
-          onBankUpdated={(subjects, questions) => {
-            setBankData({ subjects, questions });
+          editedBuiltinQuestions={bankData.editedBuiltinQuestions}
+          deletedBuiltinIds={bankData.deletedBuiltinIds}
+          onBankUpdated={(
+            subjects,
+            questions,
+            editedBuiltinQuestions,
+            deletedBuiltinIds
+          ) => {
+            setBankData((prev) => ({
+              subjects,
+              questions,
+              editedBuiltinQuestions:
+                editedBuiltinQuestions ?? prev?.editedBuiltinQuestions ?? {},
+              deletedBuiltinIds: deletedBuiltinIds ?? prev?.deletedBuiltinIds ?? [],
+            }));
             onQuestionsChanged();
           }}
           onStatus={(msg) => setStatusMessage(msg)}

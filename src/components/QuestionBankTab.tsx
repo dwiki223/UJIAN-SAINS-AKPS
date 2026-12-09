@@ -6,7 +6,9 @@ import {
   CheckCircle2,
   FileText,
   FileUp,
+  Pencil,
   Plus,
+  Save,
   Sparkles,
   Trash2,
   X,
@@ -15,7 +17,9 @@ import { formatFirestoreErrorMessage } from '../firebase.ts';
 import type { OptionKey, Question, SubjectId, SubjectMeta } from '../types/exam.ts';
 import {
   deleteCustomQuestionFromFirestore,
+  markBuiltinQuestionDeletedInFirestore,
   syncCustomQuestionsToFirestore,
+  upsertQuestionToFirestore,
 } from '../utils/firebaseSync.ts';
 import type { ExtractedQuestionDraft } from '../utils/questionParser.ts';
 
@@ -29,7 +33,14 @@ interface QuestionBankTabProps {
   allowRetake: boolean;
   subjects: SubjectMeta[];
   questions: Record<SubjectId, Question[]>;
-  onBankUpdated: (subjects: SubjectMeta[], questions: Record<SubjectId, Question[]>) => void;
+  editedBuiltinQuestions?: Record<string, Question>;
+  deletedBuiltinIds?: string[];
+  onBankUpdated: (
+    subjects: SubjectMeta[],
+    questions: Record<SubjectId, Question[]>,
+    editedBuiltinQuestions?: Record<string, Question>,
+    deletedBuiltinIds?: string[]
+  ) => void;
   onStatus: (msg: { type: 'success' | 'error'; text: string }) => void;
   onSyncedNow: () => void;
   onFirebaseError?: (msg: string) => void;
@@ -51,6 +62,7 @@ export const QuestionBankTab: React.FC<QuestionBankTabProps> = ({
   allowRetake,
   subjects,
   questions,
+  editedBuiltinQuestions,
   onBankUpdated,
   onStatus,
   onSyncedNow,
@@ -82,6 +94,20 @@ export const QuestionBankTab: React.FC<QuestionBankTabProps> = ({
   const [savingDrafts, setSavingDrafts] = useState(false);
 
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // Inline edit question state
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editSubject, setEditSubject] = useState<SubjectId>('matematika');
+  const [editTopic, setEditTopic] = useState('');
+  const [editStem, setEditStem] = useState('');
+  const [editOptionA, setEditOptionA] = useState('');
+  const [editOptionB, setEditOptionB] = useState('');
+  const [editOptionC, setEditOptionC] = useState('');
+  const [editOptionD, setEditOptionD] = useState('');
+  const [editCorrect, setEditCorrect] = useState<OptionKey>('A');
+  const [editExplanation, setEditExplanation] = useState('');
+  const [editSubmitting, setEditSubmitting] = useState(false);
 
   function openManualForm() {
     setManualSubject(bankSubject);
@@ -302,8 +328,95 @@ export const QuestionBankTab: React.FC<QuestionBankTabProps> = ({
     }
   }
 
-  async function handleDeleteCustomQuestion(q: Question) {
+  function startEditingQuestion(q: Question) {
+    const optMap = new Map(q.options.map((o) => [o.key, o.text]));
+    setConfirmDeleteId(null);
+    setEditingId(q.id);
+    setEditSubject(q.subject);
+    setEditTopic(q.topic || '');
+    setEditStem(q.stem);
+    setEditOptionA(optMap.get('A') || '');
+    setEditOptionB(optMap.get('B') || '');
+    setEditOptionC(optMap.get('C') || '');
+    setEditOptionD(optMap.get('D') || '');
+    setEditCorrect(q.correctAnswer);
+    setEditExplanation(q.explanation || '');
+  }
+
+  async function handleSaveEditQuestion(e: React.FormEvent, original: Question) {
+    e.preventDefault();
+    setEditSubmitting(true);
+
+    try {
+      const res = await fetch(`/api/teacher/questions/${encodeURIComponent(original.id)}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${teacherToken}`,
+        },
+        body: JSON.stringify({
+          subject: editSubject,
+          topic: editTopic,
+          stem: editStem,
+          optionA: editOptionA,
+          optionB: editOptionB,
+          optionC: editOptionC,
+          optionD: editOptionD,
+          correctAnswer: editCorrect,
+          explanation: editExplanation,
+        }),
+      });
+
+      const data = (await res.json()) as {
+        question?: Question;
+        subjects?: SubjectMeta[];
+        questions?: Record<SubjectId, Question[]>;
+        editedBuiltinQuestions?: Record<string, Question>;
+        deletedBuiltinIds?: string[];
+        error?: string;
+      };
+
+      if (!res.ok || !data.subjects || !data.questions || !data.question) {
+        onStatus({ type: 'error', text: data.error || 'Gagal menyimpan perubahan soal.' });
+        return;
+      }
+
+      onBankUpdated(
+        data.subjects,
+        data.questions,
+        data.editedBuiltinQuestions,
+        data.deletedBuiltinIds
+      );
+      setBankSubject(data.question.subject);
+      setEditingId(null);
+
+      let syncedCloud = false;
+      if (firebaseUser && firebaseUser.emailVerified) {
+        try {
+          await upsertQuestionToFirestore(firebaseUser, data.question, allowRetake);
+          onSyncedNow();
+          syncedCloud = true;
+        } catch (err) {
+          onFirebaseError?.(formatFirestoreErrorMessage(err));
+        }
+      }
+
+      onStatus({
+        type: 'success',
+        text: `Perubahan soal nomor ${data.question.number} berhasil disimpan${
+          syncedCloud ? ' & disinkronkan ke Firebase' : ''
+        }.`,
+      });
+    } catch {
+      onStatus({ type: 'error', text: 'Gagal terhubung ke server saat menyimpan perubahan.' });
+    } finally {
+      setEditSubmitting(false);
+    }
+  }
+
+  async function handleDeleteQuestion(q: Question) {
     setDeletingId(q.id);
+    setConfirmDeleteId(null);
     try {
       const res = await fetch(`/api/teacher/questions/${encodeURIComponent(q.id)}`, {
         method: 'DELETE',
@@ -311,28 +424,50 @@ export const QuestionBankTab: React.FC<QuestionBankTabProps> = ({
       });
 
       const data = (await res.json()) as {
+        isBuiltin?: boolean;
         subjects?: SubjectMeta[];
         questions?: Record<SubjectId, Question[]>;
+        editedBuiltinQuestions?: Record<string, Question>;
+        deletedBuiltinIds?: string[];
         error?: string;
       };
 
       if (!res.ok || !data.subjects || !data.questions) {
-        onStatus({ type: 'error', text: data.error || 'Gagal menghapus soal tambahan.' });
+        onStatus({ type: 'error', text: data.error || 'Gagal menghapus soal.' });
         return;
       }
 
-      onBankUpdated(data.subjects, data.questions);
+      onBankUpdated(
+        data.subjects,
+        data.questions,
+        data.editedBuiltinQuestions,
+        data.deletedBuiltinIds
+      );
+      if (editingId === q.id) {
+        setEditingId(null);
+      }
 
+      let syncedCloud = false;
       if (firebaseUser && firebaseUser.emailVerified) {
         try {
-          await deleteCustomQuestionFromFirestore(firebaseUser.uid, q.id);
+          if (data.isBuiltin) {
+            await markBuiltinQuestionDeletedInFirestore(firebaseUser, q.id, q.subject, allowRetake);
+          } else {
+            await deleteCustomQuestionFromFirestore(firebaseUser.uid, q.id);
+          }
           onSyncedNow();
+          syncedCloud = true;
         } catch (err) {
           onFirebaseError?.(formatFirestoreErrorMessage(err));
         }
       }
 
-      onStatus({ type: 'success', text: `Soal nomor ${q.number} berhasil dihapus.` });
+      onStatus({
+        type: 'success',
+        text: `Soal nomor ${q.number} berhasil dihapus${
+          syncedCloud ? ' & disinkronkan ke Firebase' : ''
+        }.`,
+      });
     } catch {
       onStatus({ type: 'error', text: 'Gagal terhubung ke server.' });
     } finally {
@@ -762,6 +897,7 @@ export const QuestionBankTab: React.FC<QuestionBankTabProps> = ({
       <div className="space-y-3">
         {activeQuestions.map((q) => {
           const isCustom = q.sourceType && q.sourceType !== 'builtin';
+          const isEditedBuiltin = !isCustom && Boolean(editedBuiltinQuestions?.[q.id]);
           const sourceLabel =
             q.sourceType === 'pdf'
               ? 'Impor PDF'
@@ -769,66 +905,268 @@ export const QuestionBankTab: React.FC<QuestionBankTabProps> = ({
               ? 'Impor Word'
               : q.sourceType === 'manual'
               ? 'Tambah Manual'
+              : isEditedBuiltin
+              ? 'Bawaan (Diedit)'
               : 'Bawaan';
 
-          return (
-            <article key={q.id} className="rounded-xl border border-slate-200 bg-white p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono font-bold text-slate-700 tabular-nums">
-                    No. {q.number} · {q.topic}
-                  </span>
-                  <span
-                    className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
-                      isCustom
-                        ? 'bg-blue-50 text-blue-800 border border-blue-200'
-                        : 'bg-slate-100 text-slate-600'
-                    }`}
-                  >
-                    {sourceLabel}
-                  </span>
-                </div>
+          const isEditing = editingId === q.id;
+          const isConfirmingDelete = confirmDeleteId === q.id;
+          const canDelete = activeQuestions.length > 1;
 
-                <div className="flex items-center gap-3">
-                  <span className="font-semibold text-emerald-700">Kunci: {q.correctAnswer}</span>
-                  {isCustom && (
+          return (
+            <article
+              key={q.id}
+              className={`rounded-xl border bg-white p-5 ${
+                isEditing ? 'border-blue-300 ring-1 ring-blue-200' : 'border-slate-200'
+              }`}
+            >
+              {isEditing ? (
+                <form
+                  onSubmit={(e) => void handleSaveEditQuestion(e, q)}
+                  className="space-y-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+                    <span className="font-mono text-xs font-bold text-blue-800">
+                      Edit Soal No. {q.number}
+                    </span>
                     <button
                       type="button"
-                      disabled={deletingId === q.id}
-                      onClick={() => void handleDeleteCustomQuestion(q)}
-                      aria-label={`Hapus soal nomor ${q.number}`}
-                      className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                      onClick={() => setEditingId(null)}
+                      aria-label={`Batal edit soal nomor ${q.number}`}
+                      className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      <span>Hapus</span>
+                      <X className="h-4 w-4" />
                     </button>
-                  )}
-                </div>
-              </div>
-
-              <p className="mt-2 font-serif text-base text-slate-900 whitespace-pre-line">
-                {q.stem}
-              </p>
-
-              <div className="mt-3 grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
-                {q.options.map((opt) => (
-                  <div
-                    key={opt.key}
-                    className={`rounded-lg border px-3 py-2 ${
-                      opt.key === q.correctAnswer
-                        ? 'border-emerald-300 bg-emerald-50/70 font-semibold text-emerald-950'
-                        : 'border-slate-200 bg-slate-50 text-slate-700'
-                    }`}
-                  >
-                    {opt.key}. {opt.text}
                   </div>
-                ))}
-              </div>
 
-              {q.explanation && (
-                <p className="mt-2.5 text-xs text-slate-600">
-                  <strong className="text-slate-800">Pembahasan:</strong> {q.explanation}
-                </p>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Mata Pelajaran
+                      </label>
+                      <select
+                        value={editSubject}
+                        onChange={(e) => setEditSubject(e.target.value as SubjectId)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                      >
+                        {subjects.map((sub) => (
+                          <option key={sub.id} value={sub.id}>
+                            {sub.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Topik / Materi
+                      </label>
+                      <input
+                        type="text"
+                        value={editTopic}
+                        onChange={(e) => setEditTopic(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Kunci Jawaban Benar
+                      </label>
+                      <select
+                        value={editCorrect}
+                        onChange={(e) => setEditCorrect(e.target.value as OptionKey)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-emerald-800"
+                      >
+                        <option value="A">Pilihan A</option>
+                        <option value="B">Pilihan B</option>
+                        <option value="C">Pilihan C</option>
+                        <option value="D">Pilihan D</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Pertanyaan Soal
+                    </label>
+                    <textarea
+                      rows={3}
+                      required
+                      value={editStem}
+                      onChange={(e) => setEditStem(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">Opsi A</label>
+                      <input
+                        type="text"
+                        required
+                        value={editOptionA}
+                        onChange={(e) => setEditOptionA(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">Opsi B</label>
+                      <input
+                        type="text"
+                        required
+                        value={editOptionB}
+                        onChange={(e) => setEditOptionB(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">Opsi C</label>
+                      <input
+                        type="text"
+                        required
+                        value={editOptionC}
+                        onChange={(e) => setEditOptionC(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">Opsi D</label>
+                      <input
+                        type="text"
+                        required
+                        value={editOptionD}
+                        onChange={(e) => setEditOptionD(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700">
+                      Pembahasan (Opsional)
+                    </label>
+                    <input
+                      type="text"
+                      value={editExplanation}
+                      onChange={(e) => setEditExplanation(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                    />
+                  </div>
+
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingId(null)}
+                      className="rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={editSubmitting}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      <span>{editSubmitting ? 'Menyimpan...' : 'Simpan Perubahan'}</span>
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-bold text-slate-700 tabular-nums">
+                        No. {q.number} · {q.topic}
+                      </span>
+                      <span
+                        className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                          isCustom || isEditedBuiltin
+                            ? 'bg-blue-50 text-blue-800 border border-blue-200'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {sourceLabel}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-emerald-700">
+                        Kunci: {q.correctAnswer}
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() => startEditingQuestion(q)}
+                        aria-label={`Edit soal nomor ${q.number}`}
+                        className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-blue-700"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        <span>Edit</span>
+                      </button>
+
+                      {isConfirmingDelete ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={deletingId === q.id}
+                            onClick={() => void handleDeleteQuestion(q)}
+                            aria-label={`Konfirmasi hapus soal nomor ${q.number}`}
+                            className="inline-flex items-center gap-1 rounded bg-red-700 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-50"
+                          >
+                            <span>{deletingId === q.id ? 'Menghapus...' : 'Ya, Hapus'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            Batal
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={deletingId === q.id || !canDelete}
+                          title={
+                            canDelete
+                              ? 'Hapus soal ini'
+                              : 'Minimal harus tersisa 1 soal pada setiap mata pelajaran'
+                          }
+                          onClick={() => setConfirmDeleteId(q.id)}
+                          aria-label={`Hapus soal nomor ${q.number}`}
+                          className="inline-flex items-center gap-1 rounded border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Hapus</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <p className="mt-2 font-serif text-base text-slate-900 whitespace-pre-line">
+                    {q.stem}
+                  </p>
+
+                  <div className="mt-3 grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+                    {q.options.map((opt) => (
+                      <div
+                        key={opt.key}
+                        className={`rounded-lg border px-3 py-2 ${
+                          opt.key === q.correctAnswer
+                            ? 'border-emerald-300 bg-emerald-50/70 font-semibold text-emerald-950'
+                            : 'border-slate-200 bg-slate-50 text-slate-700'
+                        }`}
+                      >
+                        {opt.key}. {opt.text}
+                      </div>
+                    ))}
+                  </div>
+
+                  {q.explanation && (
+                    <p className="mt-2.5 text-xs text-slate-600">
+                      <strong className="text-slate-800">Pembahasan:</strong> {q.explanation}
+                    </p>
+                  )}
+                </>
               )}
             </article>
           );

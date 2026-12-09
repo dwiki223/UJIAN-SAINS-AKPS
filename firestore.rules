@@ -237,7 +237,7 @@ service cloud.firestore {
         && data.correctAnswer in ['A', 'B', 'C', 'D']
         && data.explanation is string && data.explanation.size() <= 2000
         && data.sourceType is string && data.sourceType.size() <= 16
-        && data.sourceType in ['manual', 'pdf', 'word']
+        && data.sourceType in ['manual', 'pdf', 'word', 'builtin', 'builtin_deleted']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }

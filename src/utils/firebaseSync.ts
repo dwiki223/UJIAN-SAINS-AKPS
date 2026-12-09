@@ -30,6 +30,8 @@ export interface FirestoreWorkspaceState {
   roster: StudentIdentity[];
   submissions: ExamSubmission[];
   customQuestions: Question[];
+  editedBuiltinQuestions: Record<string, Question>;
+  deletedBuiltinIds: string[];
 }
 
 function stableHash(input: string): string {
@@ -230,6 +232,8 @@ export async function loadTeacherFirestoreState(uid: string): Promise<FirestoreW
   }
 
   const customQuestions: Question[] = [];
+  const editedBuiltinQuestions: Record<string, Question> = {};
+  const deletedBuiltinIds: string[] = [];
   try {
     const qq = query(
       collection(db, questionsPath),
@@ -239,36 +243,65 @@ export async function loadTeacherFirestoreState(uid: string): Promise<FirestoreW
     const qSnap = await getDocs(qq);
     qSnap.forEach((docSnap) => {
       const d = docSnap.data();
+      const qId = typeof d.questionId === 'string' && d.questionId ? d.questionId : docSnap.id;
+
+      if (d.sourceType === 'builtin_deleted') {
+        if (!deletedBuiltinIds.includes(qId)) {
+          deletedBuiltinIds.push(qId);
+        }
+        return;
+      }
+
+      if (typeof d.stem !== 'string' || typeof d.optionA !== 'string') {
+        return;
+      }
+
       const sourceType =
-        d.sourceType === 'pdf' || d.sourceType === 'word' || d.sourceType === 'manual'
+        d.sourceType === 'builtin' ||
+        d.sourceType === 'pdf' ||
+        d.sourceType === 'word' ||
+        d.sourceType === 'manual'
           ? d.sourceType
           : 'manual';
-      if (typeof d.stem === 'string' && typeof d.optionA === 'string') {
-        customQuestions.push({
-          id: typeof d.questionId === 'string' ? d.questionId : docSnap.id,
-          number: 0,
-          subject: clampSubject(typeof d.subject === 'string' ? d.subject : undefined),
-          topic: typeof d.topic === 'string' && d.topic ? d.topic : 'Tambahan',
-          stem: d.stem,
-          options: [
-            { key: 'A', text: String(d.optionA ?? '') },
-            { key: 'B', text: String(d.optionB ?? '') },
-            { key: 'C', text: String(d.optionC ?? '') },
-            { key: 'D', text: String(d.optionD ?? '') },
-          ],
-          correctAnswer: clampOptionKey(
-            typeof d.correctAnswer === 'string' ? d.correctAnswer : undefined
-          ),
-          explanation: typeof d.explanation === 'string' ? d.explanation : '',
-          sourceType,
-        });
+
+      const parsedQuestion: Question = {
+        id: qId,
+        number: 0,
+        subject: clampSubject(typeof d.subject === 'string' ? d.subject : undefined),
+        topic: typeof d.topic === 'string' && d.topic ? d.topic : 'Tambahan',
+        stem: d.stem,
+        options: [
+          { key: 'A', text: String(d.optionA ?? '') },
+          { key: 'B', text: String(d.optionB ?? '') },
+          { key: 'C', text: String(d.optionC ?? '') },
+          { key: 'D', text: String(d.optionD ?? '') },
+        ],
+        correctAnswer: clampOptionKey(
+          typeof d.correctAnswer === 'string' ? d.correctAnswer : undefined
+        ),
+        explanation: typeof d.explanation === 'string' ? d.explanation : '',
+        sourceType,
+      };
+
+      if (sourceType === 'builtin') {
+        editedBuiltinQuestions[qId] = parsedQuestion;
+      } else {
+        customQuestions.push(parsedQuestion);
       }
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, questionsPath);
   }
 
-  return { allowRetake, lastSyncedAt, roster, submissions, customQuestions };
+  return {
+    allowRetake,
+    lastSyncedAt,
+    roster,
+    submissions,
+    customQuestions,
+    editedBuiltinQuestions,
+    deletedBuiltinIds,
+  };
 }
 
 export async function syncRosterToFirestore(
@@ -472,6 +505,30 @@ export async function syncSubmissionsToFirestore(
   return createdCount;
 }
 
+function buildFirestoreQuestionFields(q: Question) {
+  const optMap = new Map(q.options.map((o) => [o.key, o.text]));
+  const sourceType =
+    q.sourceType === 'builtin' ||
+    q.sourceType === 'pdf' ||
+    q.sourceType === 'word' ||
+    q.sourceType === 'manual'
+      ? q.sourceType
+      : 'manual';
+
+  return {
+    subject: clampSubject(q.subject),
+    topic: clampStr(q.topic, 80, 'Tambahan'),
+    stem: clampStr(q.stem, 4000, 'Pertanyaan'),
+    optionA: clampStr(optMap.get('A'), 1000, 'Pilihan A'),
+    optionB: clampStr(optMap.get('B'), 1000, 'Pilihan B'),
+    optionC: clampStr(optMap.get('C'), 1000, 'Pilihan C'),
+    optionD: clampStr(optMap.get('D'), 1000, 'Pilihan D'),
+    correctAnswer: clampOptionKey(q.correctAnswer),
+    explanation: clampStr(q.explanation, 2000, ''),
+    sourceType,
+  };
+}
+
 export async function syncCustomQuestionsToFirestore(
   user: User,
   questions: Question[],
@@ -487,55 +544,63 @@ export async function syncCustomQuestionsToFirestore(
     totalSubmissionsCount: 0,
   });
 
-  const existingIds = new Set<string>();
+  const existingById = new Map<string, Record<string, unknown>>();
   try {
     const snap = await getDocs(
       query(collection(db, questionsPath), where('ownerId', '==', uid), limit(500))
     );
-    snap.forEach((docSnap) => existingIds.add(docSnap.id));
+    snap.forEach((docSnap) => existingById.set(docSnap.id, docSnap.data()));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, questionsPath);
   }
 
   let batch = writeBatch(db);
   let batchOps = 0;
-  let createdCount = 0;
+  let writtenCount = 0;
 
   for (const q of questions) {
     const docId = toFirestoreQuestionId(q.id);
-    if (existingIds.has(docId)) continue;
-
-    const optMap = new Map(q.options.map((o) => [o.key, o.text]));
-    const sourceType =
-      q.sourceType === 'pdf' || q.sourceType === 'word' || q.sourceType === 'manual'
-        ? q.sourceType
-        : 'manual';
-
+    const fields = buildFirestoreQuestionFields(q);
+    const prev = existingById.get(docId);
     const ref = doc(db, questionsPath, docId);
-    batch.set(ref, {
-      ownerId: uid,
-      questionId: docId,
-      subject: clampSubject(q.subject),
-      topic: clampStr(q.topic, 80, 'Tambahan'),
-      stem: clampStr(q.stem, 4000, 'Pertanyaan'),
-      optionA: clampStr(optMap.get('A'), 1000, 'Pilihan A'),
-      optionB: clampStr(optMap.get('B'), 1000, 'Pilihan B'),
-      optionC: clampStr(optMap.get('C'), 1000, 'Pilihan C'),
-      optionD: clampStr(optMap.get('D'), 1000, 'Pilihan D'),
-      correctAnswer: clampOptionKey(q.correctAnswer),
-      explanation: clampStr(q.explanation, 2000, ''),
-      sourceType,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    batchOps += 1;
-    createdCount += 1;
+
+    if (!prev) {
+      batch.set(ref, {
+        ownerId: uid,
+        questionId: docId,
+        ...fields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batchOps += 1;
+      writtenCount += 1;
+    } else {
+      const changed =
+        prev.subject !== fields.subject ||
+        prev.topic !== fields.topic ||
+        prev.stem !== fields.stem ||
+        prev.optionA !== fields.optionA ||
+        prev.optionB !== fields.optionB ||
+        prev.optionC !== fields.optionC ||
+        prev.optionD !== fields.optionD ||
+        prev.correctAnswer !== fields.correctAnswer ||
+        prev.explanation !== fields.explanation ||
+        prev.sourceType !== fields.sourceType;
+      if (changed) {
+        batch.update(ref, {
+          ...fields,
+          updatedAt: serverTimestamp(),
+        });
+        batchOps += 1;
+        writtenCount += 1;
+      }
+    }
 
     if (batchOps >= 400) {
       try {
         await batch.commit();
       } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, questionsPath);
+        handleFirestoreError(error, OperationType.WRITE, questionsPath);
       }
       batch = writeBatch(db);
       batchOps = 0;
@@ -546,11 +611,123 @@ export async function syncCustomQuestionsToFirestore(
     try {
       await batch.commit();
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, questionsPath);
+      handleFirestoreError(error, OperationType.WRITE, questionsPath);
     }
   }
 
-  return createdCount;
+  return writtenCount;
+}
+
+export async function upsertQuestionToFirestore(
+  user: User,
+  question: Question,
+  allowRetake = true
+): Promise<void> {
+  const uid = user.uid;
+  const docId = toFirestoreQuestionId(question.id);
+  const path = `users/${uid}/questions/${docId}`;
+
+  await ensureTeacherWorkspaceProfile(user, {
+    allowRetake,
+    totalRosterCount: 0,
+    totalSubmissionsCount: 0,
+  });
+
+  const fields = buildFirestoreQuestionFields(question);
+  const ref = doc(db, 'users', uid, 'questions', docId);
+
+  let existsAlready = false;
+  try {
+    const snap = await getDoc(ref);
+    existsAlready = snap.exists();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+
+  if (!existsAlready) {
+    try {
+      await setDoc(ref, {
+        ownerId: uid,
+        questionId: docId,
+        ...fields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  } else {
+    try {
+      await updateDoc(ref, {
+        ...fields,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+}
+
+export async function markBuiltinQuestionDeletedInFirestore(
+  user: User,
+  questionId: string,
+  subject: SubjectId,
+  allowRetake = true
+): Promise<void> {
+  const uid = user.uid;
+  const docId = toFirestoreQuestionId(questionId);
+  const path = `users/${uid}/questions/${docId}`;
+
+  await ensureTeacherWorkspaceProfile(user, {
+    allowRetake,
+    totalRosterCount: 0,
+    totalSubmissionsCount: 0,
+  });
+
+  const ref = doc(db, 'users', uid, 'questions', docId);
+  let existsAlready = false;
+  try {
+    const snap = await getDoc(ref);
+    existsAlready = snap.exists();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+
+  const tombstoneFields = {
+    subject: clampSubject(subject),
+    topic: 'Dihapus',
+    stem: 'DELETED',
+    optionA: 'DELETED',
+    optionB: 'DELETED',
+    optionC: 'DELETED',
+    optionD: 'DELETED',
+    correctAnswer: 'A' as const,
+    explanation: '',
+    sourceType: 'builtin_deleted' as const,
+  };
+
+  if (!existsAlready) {
+    try {
+      await setDoc(ref, {
+        ownerId: uid,
+        questionId: docId,
+        ...tombstoneFields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  } else {
+    try {
+      await updateDoc(ref, {
+        ...tombstoneFields,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
 }
 
 export async function deleteCustomQuestionFromFirestore(
@@ -563,6 +740,34 @@ export async function deleteCustomQuestionFromFirestore(
     await deleteDoc(doc(db, 'users', uid, 'questions', docId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function syncQuestionBankStateToFirestore(
+  user: User,
+  params: {
+    customQuestions: Question[];
+    editedBuiltinQuestions: Record<string, Question>;
+    deletedBuiltinIds: string[];
+  },
+  allowRetake = true
+): Promise<void> {
+  const toUpsert: Question[] = [
+    ...params.customQuestions,
+    ...Object.values(params.editedBuiltinQuestions),
+  ];
+
+  if (toUpsert.length > 0) {
+    await syncCustomQuestionsToFirestore(user, toUpsert, allowRetake);
+  }
+
+  for (const delId of params.deletedBuiltinIds) {
+    const inferredSubject: SubjectId = delId.startsWith('ipa-')
+      ? 'ipa'
+      : delId.startsWith('ips-')
+      ? 'ips'
+      : 'matematika';
+    await markBuiltinQuestionDeletedInFirestore(user, delId, inferredSubject, allowRetake);
   }
 }
 

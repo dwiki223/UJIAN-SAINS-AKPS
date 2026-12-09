@@ -72,3 +72,10 @@ test('Dirty Dozen adversarial payloads are rejected against blueprint constraint
   assert.equal(assertDirtyPayloadRejected({ ...baseValid, name: 'A'.repeat(120) }, 'teacher1', true).allowed, false);
   assert.equal(assertDirtyPayloadRejected({ ...baseValid, allowedSubject: 'fisika' }, 'teacher1', true).allowed, false);
 });
+
+test('CustomQuestion blueprint and rules support edited and deleted built-in questions', () => {
+  const qEntity = blueprint.entities.CustomQuestion;
+  assert.ok(qEntity.properties.sourceType.enum?.includes('builtin'));
+  assert.ok(qEntity.properties.sourceType.enum?.includes('builtin_deleted'));
+  assert.match(rulesSource, /'builtin_deleted'/);
+});

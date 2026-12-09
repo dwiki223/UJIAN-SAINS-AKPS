@@ -347,9 +347,9 @@
         },
         "sourceType": {
           "type": "string",
-          "enum": ["manual", "pdf", "word"],
+          "enum": ["manual", "pdf", "word", "builtin", "builtin_deleted"],
           "maxLength": 16,
-          "description": "Sumber pembuatan soal."
+          "description": "Sumber pembuatan atau status suntingan soal."
         },
         "createdAt": {
           "type": "string",

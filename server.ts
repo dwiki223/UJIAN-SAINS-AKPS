@@ -31,6 +31,12 @@ import {
   parseRosterFile,
 } from './src/utils/excelService.ts';
 import {
+  applyQuestionDelete,
+  applyQuestionEdit,
+  buildMergedQuestionsForSubject,
+  buildMergedSubjectsMeta,
+} from './src/utils/questionBank.ts';
+import {
   parseMultipleChoiceQuestionsFromText,
   type ExtractedQuestionDraft,
 } from './src/utils/questionParser.ts';
@@ -287,28 +293,11 @@ async function verifyFirebaseIdToken(
 }
 
 function getMergedQuestionsForSubject(store: ExamStoreData, subject: SubjectId): Question[] {
-  const builtin = QUESTIONS[subject].map((q) => ({
-    ...q,
-    sourceType: 'builtin' as const,
-  }));
-  const custom = store.customQuestions
-    .filter((q) => q.subject === subject)
-    .map((q, index) => ({
-      ...q,
-      number: builtin.length + index + 1,
-      sourceType: q.sourceType || ('manual' as const),
-    }));
-  return [...builtin, ...custom];
+  return buildMergedQuestionsForSubject(QUESTIONS, store, subject);
 }
 
 function getMergedSubjects(store: ExamStoreData): SubjectMeta[] {
-  return SUBJECTS.map((meta) => {
-    const merged = getMergedQuestionsForSubject(store, meta.id);
-    return {
-      ...meta,
-      questionCount: merged.length,
-    };
-  });
+  return buildMergedSubjectsMeta(SUBJECTS, QUESTIONS, store);
 }
 
 function getMergedQuestionsRecord(store: ExamStoreData): Record<SubjectId, Question[]> {
@@ -1012,6 +1001,8 @@ async function startServer() {
     res.json({
       subjects: getMergedSubjects(store),
       questions: getMergedQuestionsRecord(store),
+      editedBuiltinQuestions: store.editedBuiltinQuestions,
+      deletedBuiltinIds: store.deletedBuiltinIds,
     });
   });
 
@@ -1292,9 +1283,93 @@ async function startServer() {
     });
   });
 
-  // Restore/merge custom questions synced from Firebase Firestore
+  // Edit any question (custom or built-in)
+  app.put('/api/teacher/questions/:id', requireTeacherAuth, (req, res) => {
+    const targetId = String(req.params.id || '').trim();
+    if (!targetId) {
+      res.status(400).json({ error: 'ID soal tidak valid.' });
+      return;
+    }
+
+    const body = req.body as {
+      subject?: unknown;
+      topic?: unknown;
+      stem?: unknown;
+      optionA?: unknown;
+      optionB?: unknown;
+      optionC?: unknown;
+      optionD?: unknown;
+      correctAnswer?: unknown;
+      explanation?: unknown;
+    };
+
+    if (!isValidSubject(body.subject)) {
+      res.status(400).json({ error: 'Mata pelajaran tidak valid.' });
+      return;
+    }
+
+    const stem = typeof body.stem === 'string' ? body.stem.trim().slice(0, 4000) : '';
+    const optionA = typeof body.optionA === 'string' ? body.optionA.trim().slice(0, 1000) : '';
+    const optionB = typeof body.optionB === 'string' ? body.optionB.trim().slice(0, 1000) : '';
+    const optionC = typeof body.optionC === 'string' ? body.optionC.trim().slice(0, 1000) : '';
+    const optionD = typeof body.optionD === 'string' ? body.optionD.trim().slice(0, 1000) : '';
+    const correctAnswer = sanitizeOptionKey(body.correctAnswer);
+    const topic =
+      typeof body.topic === 'string' && body.topic.trim()
+        ? body.topic.trim().slice(0, 80)
+        : 'Umum';
+    const explanation =
+      typeof body.explanation === 'string' ? body.explanation.trim().slice(0, 2000) : '';
+
+    if (!stem || !optionA || !optionB || !optionC || !optionD) {
+      res.status(400).json({ error: 'Pertanyaan dan seluruh pilihan A, B, C, D wajib diisi.' });
+      return;
+    }
+    if (!correctAnswer) {
+      res.status(400).json({ error: 'Kunci jawaban harus A, B, C, atau D.' });
+      return;
+    }
+
+    const store = loadStore();
+    const editResult = applyQuestionEdit(QUESTIONS, store, targetId, {
+      subject: body.subject,
+      topic,
+      stem,
+      optionA,
+      optionB,
+      optionC,
+      optionD,
+      correctAnswer,
+      explanation,
+    });
+
+    if (editResult.ok === false) {
+      res.status(404).json({ error: editResult.error });
+      return;
+    }
+
+    saveStore(store);
+
+    const mergedList = getMergedQuestionsForSubject(store, editResult.updated.subject);
+    const savedQuestion = mergedList.find((q) => q.id === targetId) || editResult.updated;
+
+    res.json({
+      question: savedQuestion,
+      isBuiltin: editResult.isBuiltin,
+      subjects: getMergedSubjects(store),
+      questions: getMergedQuestionsRecord(store),
+      editedBuiltinQuestions: store.editedBuiltinQuestions,
+      deletedBuiltinIds: store.deletedBuiltinIds,
+    });
+  });
+
+  // Restore/merge custom, edited built-in, and deleted built-in questions synced from Firebase Firestore
   app.post('/api/teacher/questions/sync', requireTeacherAuth, (req, res) => {
-    const body = req.body as { questions?: unknown };
+    const body = req.body as {
+      questions?: unknown;
+      editedBuiltinQuestions?: unknown;
+      deletedBuiltinIds?: unknown;
+    };
     if (!Array.isArray(body.questions)) {
       res.status(400).json({ error: 'Format sinkronisasi soal tidak valid.' });
       return;
@@ -1333,6 +1408,49 @@ async function startServer() {
       importedCount += 1;
     }
 
+    if (
+      body.editedBuiltinQuestions &&
+      typeof body.editedBuiltinQuestions === 'object' &&
+      !Array.isArray(body.editedBuiltinQuestions)
+    ) {
+      for (const [id, rawVal] of Object.entries(
+        body.editedBuiltinQuestions as Record<string, unknown>
+      )) {
+        if (!rawVal || typeof rawVal !== 'object') continue;
+        if (store.editedBuiltinQuestions[id] || store.deletedBuiltinIds.includes(id)) continue;
+        const raw = rawVal as Partial<Question>;
+        if (!isValidSubject(raw.subject) || !raw.stem || !Array.isArray(raw.options)) continue;
+        const correctAnswer = sanitizeOptionKey(raw.correctAnswer);
+        if (!correctAnswer || raw.options.length < 4) continue;
+
+        store.editedBuiltinQuestions[id] = {
+          id: String(id).slice(0, 128),
+          number: 0,
+          subject: raw.subject,
+          topic: typeof raw.topic === 'string' && raw.topic.trim() ? raw.topic.trim().slice(0, 80) : 'Umum',
+          stem: String(raw.stem).trim().slice(0, 4000),
+          options: raw.options.slice(0, 4).map((o, idx) => ({
+            key: (['A', 'B', 'C', 'D'] as OptionKey[])[idx],
+            text: String(o.text || '').trim().slice(0, 1000),
+          })),
+          correctAnswer,
+          explanation: typeof raw.explanation === 'string' ? raw.explanation.slice(0, 2000) : '',
+          sourceType: 'builtin',
+        };
+        importedCount += 1;
+      }
+    }
+
+    if (Array.isArray(body.deletedBuiltinIds)) {
+      for (const delId of body.deletedBuiltinIds) {
+        if (typeof delId === 'string' && delId.trim() && !store.deletedBuiltinIds.includes(delId.trim())) {
+          store.deletedBuiltinIds.push(delId.trim());
+          delete store.editedBuiltinQuestions[delId.trim()];
+          importedCount += 1;
+        }
+      }
+    }
+
     if (importedCount > 0) {
       saveStore(store);
     }
@@ -1341,23 +1459,29 @@ async function startServer() {
       importedCount,
       subjects: getMergedSubjects(store),
       questions: getMergedQuestionsRecord(store),
+      editedBuiltinQuestions: store.editedBuiltinQuestions,
+      deletedBuiltinIds: store.deletedBuiltinIds,
     });
   });
 
-  // Delete a custom-added question
+  // Delete any question (custom or built-in, keeping at least 1 per subject)
   app.delete('/api/teacher/questions/:id', requireTeacherAuth, (req, res) => {
     const targetId = String(req.params.id || '').trim();
     const store = loadStore();
-    const before = store.customQuestions.length;
-    store.customQuestions = store.customQuestions.filter((q) => q.id !== targetId);
-    if (store.customQuestions.length === before) {
-      res.status(404).json({ error: 'Soal tambahan tidak ditemukan atau merupakan soal bawaan.' });
+    const delResult = applyQuestionDelete(QUESTIONS, store, targetId);
+    if (delResult.ok === false) {
+      res.status(delResult.status).json({ error: delResult.error });
       return;
     }
     saveStore(store);
     res.json({
+      deletedId: targetId,
+      isBuiltin: delResult.isBuiltin,
+      deletedQuestion: delResult.deletedQuestion,
       subjects: getMergedSubjects(store),
       questions: getMergedQuestionsRecord(store),
+      editedBuiltinQuestions: store.editedBuiltinQuestions,
+      deletedBuiltinIds: store.deletedBuiltinIds,
     });
   });
 
