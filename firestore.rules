@@ -62,6 +62,9 @@ service cloud.firestore {
           'totalRosterCount',
           'totalSubmissionsCount',
           'lastSyncedAt',
+          'durationMatematika',
+          'durationIpa',
+          'durationIps',
           'createdAt',
           'updatedAt'
         ])
@@ -73,6 +76,9 @@ service cloud.firestore {
         && data.totalRosterCount is number && data.totalRosterCount >= 0 && data.totalRosterCount <= 50000
         && data.totalSubmissionsCount is number && data.totalSubmissionsCount >= 0 && data.totalSubmissionsCount <= 100000
         && data.lastSyncedAt is string && data.lastSyncedAt.size() >= 1 && data.lastSyncedAt.size() <= 40
+        && (!('durationMatematika' in data) || (data.durationMatematika is number && data.durationMatematika >= 1 && data.durationMatematika <= 300))
+        && (!('durationIpa' in data) || (data.durationIpa is number && data.durationIpa >= 1 && data.durationIpa <= 300))
+        && (!('durationIps' in data) || (data.durationIps is number && data.durationIps >= 1 && data.durationIps <= 300))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -259,6 +265,23 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           incoming().diff(existing()).affectedKeys().hasOnly(['allowRetake', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'durationMatematika',
+            'durationIpa',
+            'durationIps',
+            'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'allowRetake',
+            'totalRosterCount',
+            'totalSubmissionsCount',
+            'lastSyncedAt',
+            'durationMatematika',
+            'durationIpa',
+            'durationIps',
+            'updatedAt'
+          ])
           || incoming().diff(existing()).affectedKeys().hasOnly([
             'displayName',
             'allowRetake',

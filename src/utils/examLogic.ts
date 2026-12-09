@@ -334,3 +334,20 @@ export function formatDuration(seconds: number): string {
   }
   return `${pad(mins)}:${pad(secs)}`;
 }
+
+export function isVirtualKeyboardVisible(
+  currentViewportHeight: number,
+  baselineViewportHeight: number
+): boolean {
+  if (
+    !Number.isFinite(currentViewportHeight) ||
+    !Number.isFinite(baselineViewportHeight) ||
+    baselineViewportHeight <= 0 ||
+    currentViewportHeight <= 0
+  ) {
+    return false;
+  }
+  const shrinkRatio = currentViewportHeight / baselineViewportHeight;
+  const deltaPx = baselineViewportHeight - currentViewportHeight;
+  return shrinkRatio < 0.78 && deltaPx >= 120;
+}

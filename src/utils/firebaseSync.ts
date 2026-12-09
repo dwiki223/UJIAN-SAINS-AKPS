@@ -27,6 +27,7 @@ export type RosterSourceType = 'manual' | 'excel' | 'google_sheets' | 'google_dr
 export interface FirestoreWorkspaceState {
   allowRetake?: boolean;
   lastSyncedAt?: string;
+  subjectDurations?: Partial<Record<SubjectId, number>>;
   roster: StudentIdentity[];
   submissions: ExamSubmission[];
   customQuestions: Question[];
@@ -154,6 +155,7 @@ export async function loadTeacherFirestoreState(uid: string): Promise<FirestoreW
 
   let allowRetake: boolean | undefined;
   let lastSyncedAt: string | undefined;
+  const subjectDurations: Partial<Record<SubjectId, number>> = {};
 
   try {
     const userSnap = await getDoc(doc(db, 'users', uid));
@@ -161,6 +163,15 @@ export async function loadTeacherFirestoreState(uid: string): Promise<FirestoreW
       const data = userSnap.data();
       if (typeof data.allowRetake === 'boolean') allowRetake = data.allowRetake;
       if (typeof data.lastSyncedAt === 'string') lastSyncedAt = data.lastSyncedAt;
+      if (typeof data.durationMatematika === 'number' && data.durationMatematika >= 1 && data.durationMatematika <= 300) {
+        subjectDurations.matematika = Math.round(data.durationMatematika);
+      }
+      if (typeof data.durationIpa === 'number' && data.durationIpa >= 1 && data.durationIpa <= 300) {
+        subjectDurations.ipa = Math.round(data.durationIpa);
+      }
+      if (typeof data.durationIps === 'number' && data.durationIps >= 1 && data.durationIps <= 300) {
+        subjectDurations.ips = Math.round(data.durationIps);
+      }
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, userPath);
@@ -296,6 +307,7 @@ export async function loadTeacherFirestoreState(uid: string): Promise<FirestoreW
   return {
     allowRetake,
     lastSyncedAt,
+    subjectDurations: Object.keys(subjectDurations).length > 0 ? subjectDurations : undefined,
     roster,
     submissions,
     customQuestions,
@@ -795,4 +807,92 @@ export async function updateRetakeSettingInFirestore(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, userPath);
   }
+}
+
+export async function updateSubjectDurationsInFirestore(
+  user: User,
+  durations: Record<SubjectId, number>,
+  allowRetake = true
+): Promise<void> {
+  const uid = user.uid;
+  const userPath = `users/${uid}`;
+  const ref = doc(db, 'users', uid);
+
+  const clampMin = (n: number, fallback: number) =>
+    Number.isFinite(n) ? Math.max(1, Math.min(300, Math.round(n))) : fallback;
+
+  const payload = {
+    durationMatematika: clampMin(durations.matematika, 45),
+    durationIpa: clampMin(durations.ipa, 60),
+    durationIps: clampMin(durations.ips, 60),
+  };
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await ensureTeacherWorkspaceProfile(user, {
+        allowRetake,
+        totalRosterCount: 0,
+        totalSubmissionsCount: 0,
+      });
+    }
+    await updateDoc(ref, {
+      ...payload,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, userPath);
+  }
+}
+
+export async function deleteSubmissionFromFirestore(
+  uid: string,
+  submissionId: string
+): Promise<void> {
+  const docId = toFirestoreSubmissionId(submissionId);
+  const path = `users/${uid}/submissions/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'submissions', docId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteSubmissionsBatchFromFirestore(
+  uid: string,
+  submissionIds: string[]
+): Promise<number> {
+  if (submissionIds.length === 0) return 0;
+  const submissionsPath = `users/${uid}/submissions`;
+
+  let batch = writeBatch(db);
+  let batchOps = 0;
+  let deletedCount = 0;
+
+  for (const id of submissionIds) {
+    const docId = toFirestoreSubmissionId(id);
+    batch.delete(doc(db, submissionsPath, docId));
+    batchOps += 1;
+    deletedCount += 1;
+
+    if (batchOps >= 400) {
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, submissionsPath);
+      }
+      batch = writeBatch(db);
+      batchOps = 0;
+    }
+  }
+
+  if (batchOps > 0) {
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, submissionsPath);
+    }
+  }
+
+  return deletedCount;
 }

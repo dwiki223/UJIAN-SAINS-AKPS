@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   formatDuration,
   gradeExamSubmission,
+  isVirtualKeyboardVisible,
   mapTableRowsToStudents,
   parseCsvRoster,
   verifyStudentToken,
@@ -163,3 +164,12 @@ test('mapTableRowsToStudents maps Google Sheets 2D arrays to StudentIdentity rec
   assert.equal(mapped.students[0].allowedSubject, 'matematika');
   assert.equal(mapped.students[1].allowedSubject, 'semua');
 });
+
+test('isVirtualKeyboardVisible detects significant mobile/tablet soft-keyboard shrink and ignores small browser bars', () => {
+  assert.equal(isVirtualKeyboardVisible(844, 844), false);
+  assert.equal(isVirtualKeyboardVisible(780, 844), false);
+  assert.equal(isVirtualKeyboardVisible(500, 844), true);
+  assert.equal(isVirtualKeyboardVisible(420, 740), true);
+  assert.equal(isVirtualKeyboardVisible(0, 844), false);
+});
+

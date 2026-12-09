@@ -38,6 +38,18 @@
           "maxLength": 40,
           "description": "Waktu sinkronisasi terakhir dalam format ISO."
         },
+        "durationMatematika": {
+          "type": "number",
+          "description": "Durasi ujian Matematika dalam menit (1-300)."
+        },
+        "durationIpa": {
+          "type": "number",
+          "description": "Durasi ujian IPA dalam menit (1-300)."
+        },
+        "durationIps": {
+          "type": "number",
+          "description": "Durasi ujian IPS dalam menit (1-300)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

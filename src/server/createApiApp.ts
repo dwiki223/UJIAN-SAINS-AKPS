@@ -127,27 +127,6 @@ function verifySignedToken(token: string): SessionPayload | null {
   }
 }
 
-function hashPasscode(passcode: string, saltHex?: string): { salt: string; hash: string } {
-  const salt = saltHex || crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(passcode, salt, 64).toString('hex');
-  return { salt, hash: derived };
-}
-
-function verifyPasscodeAgainstRecord(
-  passcode: string,
-  record: { salt: string; hash: string }
-): boolean {
-  const { hash } = hashPasscode(passcode, record.salt);
-  const a = Buffer.from(hash, 'hex');
-  const b = Buffer.from(record.hash, 'hex');
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
-
-function verifyEnvPasscode(candidate: string, envPasscode: string): boolean {
-  const a = crypto.createHash('sha256').update(candidate).digest();
-  const b = crypto.createHash('sha256').update(envPasscode).digest();
-  return crypto.timingSafeEqual(a, b);
-}
 
 function extractBearer(req: Request): string | null {
   const auth = req.headers.authorization;
@@ -349,7 +328,25 @@ function getMergedQuestionsForSubject(store: ExamStoreData, subject: SubjectId):
 }
 
 function getMergedSubjects(store: ExamStoreData): SubjectMeta[] {
-  return buildMergedSubjectsMeta(SUBJECTS, QUESTIONS, store);
+  return buildMergedSubjectsMeta(SUBJECTS, QUESTIONS, store, store.subjectDurations);
+}
+
+function computeDashboardStats(store: ExamStoreData) {
+  const totalStudents = store.roster.length;
+  const totalSubmissions = store.submissions.length;
+  const averageScore =
+    totalSubmissions > 0
+      ? Math.round(
+          (store.submissions.reduce((sum, s) => sum + s.score, 0) / totalSubmissions) * 10
+        ) / 10
+      : 0;
+  const totalViolations = store.submissions.reduce((sum, s) => sum + s.violationCount, 0);
+  return {
+    totalStudents,
+    totalSubmissions,
+    averageScore,
+    totalViolations,
+  };
 }
 
 function getMergedQuestionsRecord(store: ExamStoreData): Record<SubjectId, Question[]> {
@@ -679,78 +676,6 @@ export function createApiApp(): Express {
     res.json({ submission });
   });
 
-  // Teacher / Proctor Auth Status
-  app.get('/api/teacher/auth-status', (_req, res) => {
-    const envPasscode = (process.env.PROCTOR_PASSCODE || '').trim();
-    const store = loadStore();
-    res.json({
-      hasPasscode: Boolean(envPasscode) || Boolean(store.passcodeRecord),
-      usesEnvPasscode: Boolean(envPasscode),
-    });
-  });
-
-  // First-run passcode bootstrap (locks permanently once claimed or env configured)
-  app.post('/api/teacher/setup-passcode', (req, res) => {
-    const envPasscode = (process.env.PROCTOR_PASSCODE || '').trim();
-    const store = loadStore();
-    if (envPasscode || store.passcodeRecord) {
-      res.status(409).json({ error: 'Kode sandi pengawas sudah dikonfigurasi.' });
-      return;
-    }
-
-    const body = req.body as { passcode?: unknown };
-    const passcode = typeof body.passcode === 'string' ? body.passcode.trim() : '';
-    if (passcode.length < 4 || passcode.length > 64) {
-      res.status(400).json({ error: 'Kode sandi minimal 4 karakter dan maksimal 64 karakter.' });
-      return;
-    }
-
-    store.passcodeRecord = {
-      ...hashPasscode(passcode),
-      createdAt: new Date().toISOString(),
-    };
-    saveStore(store);
-
-    const token = signToken({
-      role: 'teacher',
-      exp: Date.now() + 8 * 60 * 60 * 1000,
-    });
-    res.json({ token });
-  });
-
-  // Teacher login
-  app.post('/api/teacher/login', (req, res) => {
-    const body = req.body as { passcode?: unknown };
-    const passcode = typeof body.passcode === 'string' ? body.passcode.trim() : '';
-    if (!passcode) {
-      res.status(400).json({ error: 'Kode sandi pengawas wajib diisi.' });
-      return;
-    }
-
-    const envPasscode = (process.env.PROCTOR_PASSCODE || '').trim();
-    const store = loadStore();
-
-    let valid = false;
-    if (envPasscode) {
-      valid = verifyEnvPasscode(passcode, envPasscode);
-    } else if (store.passcodeRecord) {
-      valid = verifyPasscodeAgainstRecord(passcode, store.passcodeRecord);
-    } else {
-      res.status(409).json({ error: 'Kode sandi pengawas belum diatur.' });
-      return;
-    }
-
-    if (!valid) {
-      res.status(401).json({ error: 'Kode sandi pengawas salah.' });
-      return;
-    }
-
-    const token = signToken({
-      role: 'teacher',
-      exp: Date.now() + 8 * 60 * 60 * 1000,
-    });
-    res.json({ token });
-  });
 
   // Teacher Google Firebase Authentication login
   app.post('/api/teacher/google-login', async (req, res) => {
@@ -848,27 +773,13 @@ export function createApiApp(): Express {
   // Teacher dashboard data
   app.get('/api/teacher/dashboard', requireTeacherAuth, (_req, res) => {
     const store = loadStore();
-    const totalStudents = store.roster.length;
-    const totalSubmissions = store.submissions.length;
-    const averageScore =
-      totalSubmissions > 0
-        ? Math.round(
-            (store.submissions.reduce((sum, s) => sum + s.score, 0) / totalSubmissions) * 10
-          ) / 10
-        : 0;
-    const totalViolations = store.submissions.reduce((sum, s) => sum + s.violationCount, 0);
-
     res.json({
       roster: store.roster,
       isCustomRoster: store.isCustomRoster,
       allowRetake: store.allowRetake,
+      subjectDurations: store.subjectDurations,
       submissions: store.submissions,
-      stats: {
-        totalStudents,
-        totalSubmissions,
-        averageScore,
-        totalViolations,
-      },
+      stats: computeDashboardStats(store),
     });
   });
 
@@ -883,7 +794,128 @@ export function createApiApp(): Express {
       store.submissions = [];
     }
     saveStore(store);
-    res.json({ allowRetake: store.allowRetake, submissionsCount: store.submissions.length });
+    res.json({
+      allowRetake: store.allowRetake,
+      submissionsCount: store.submissions.length,
+      stats: computeDashboardStats(store),
+    });
+  });
+
+  // Update or reset exam duration (minutes) per subject
+  app.put('/api/teacher/subjects/durations', requireTeacherAuth, (req, res) => {
+    const body = req.body as {
+      durations?: Partial<Record<SubjectId, unknown>>;
+      reset?: unknown;
+    };
+    const store = loadStore();
+
+    if (body.reset === true) {
+      store.subjectDurations = {};
+      saveStore(store);
+      res.json({
+        subjects: getMergedSubjects(store),
+        subjectDurations: store.subjectDurations,
+      });
+      return;
+    }
+
+    if (!body.durations || typeof body.durations !== 'object' || Array.isArray(body.durations)) {
+      res.status(400).json({ error: 'Format durasi mata pelajaran tidak valid.' });
+      return;
+    }
+
+    const nextDurations: Partial<Record<SubjectId, number>> = { ...store.subjectDurations };
+    let updatedCount = 0;
+
+    for (const subj of ['matematika', 'ipa', 'ips'] as const) {
+      if (subj in body.durations && body.durations[subj] !== undefined) {
+        const rawVal = Number(body.durations[subj]);
+        if (!Number.isFinite(rawVal) || rawVal < 1 || rawVal > 300) {
+          res.status(400).json({
+            error: `Durasi ${subj.toUpperCase()} harus antara 1 hingga 300 menit.`,
+          });
+          return;
+        }
+        nextDurations[subj] = Math.round(rawVal);
+        updatedCount += 1;
+      }
+    }
+
+    if (updatedCount === 0) {
+      res.status(400).json({ error: 'Tidak ada perubahan durasi mata pelajaran yang dikirim.' });
+      return;
+    }
+
+    store.subjectDurations = nextDurations;
+    saveStore(store);
+
+    res.json({
+      subjects: getMergedSubjects(store),
+      subjectDurations: store.subjectDurations,
+    });
+  });
+
+  // Bulk delete submissions by ID list or subject filter
+  app.post('/api/teacher/submissions/bulk-delete', requireTeacherAuth, (req, res) => {
+    const body = req.body as {
+      ids?: unknown;
+      subject?: unknown;
+    };
+    const store = loadStore();
+    const before = store.submissions.length;
+    let deletedIds: string[] = [];
+
+    if (Array.isArray(body.ids) && body.ids.length > 0) {
+      const idSet = new Set(
+        body.ids.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      );
+      deletedIds = store.submissions.filter((sub) => idSet.has(sub.id)).map((sub) => sub.id);
+      store.submissions = store.submissions.filter((sub) => !idSet.has(sub.id));
+    } else if (isValidSubject(body.subject)) {
+      const subj = body.subject;
+      deletedIds = store.submissions.filter((sub) => sub.subject === subj).map((sub) => sub.id);
+      store.submissions = store.submissions.filter((sub) => sub.subject !== subj);
+    } else if (body.subject === 'semua') {
+      deletedIds = store.submissions.map((sub) => sub.id);
+      store.submissions = [];
+    } else {
+      res.status(400).json({ error: 'Pilih nilai yang ingin dihapus terlebih dahulu.' });
+      return;
+    }
+
+    const deletedCount = before - store.submissions.length;
+    if (deletedCount > 0) {
+      saveStore(store);
+    }
+
+    res.json({
+      deletedCount,
+      deletedIds,
+      submissions: store.submissions,
+      stats: computeDashboardStats(store),
+    });
+  });
+
+  // Delete a single submission
+  app.delete('/api/teacher/submissions/:id', requireTeacherAuth, (req, res) => {
+    const targetId = String(req.params.id || '').trim();
+    if (!targetId) {
+      res.status(400).json({ error: 'ID hasil ujian tidak valid.' });
+      return;
+    }
+    const store = loadStore();
+    const before = store.submissions.length;
+    store.submissions = store.submissions.filter((sub) => sub.id !== targetId);
+    if (store.submissions.length === before) {
+      res.status(404).json({ error: 'Data nilai siswa tidak ditemukan.' });
+      return;
+    }
+    saveStore(store);
+    res.json({
+      deletedId: targetId,
+      submissions: store.submissions,
+      stats: computeDashboardStats(store),
+    });
   });
 
   // Upload Excel (.xlsx / .csv) student roster
@@ -1054,6 +1086,7 @@ export function createApiApp(): Express {
     const store = loadStore();
     res.json({
       subjects: getMergedSubjects(store),
+      subjectDurations: store.subjectDurations,
       questions: getMergedQuestionsRecord(store),
       editedBuiltinQuestions: store.editedBuiltinQuestions,
       deletedBuiltinIds: store.deletedBuiltinIds,

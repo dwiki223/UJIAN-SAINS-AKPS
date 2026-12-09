@@ -82,3 +82,18 @@ test('CustomQuestion blueprint and rules support edited and deleted built-in que
   assert.ok(nullGuards.length >= 7, 'Expected resource == null guard on user doc and all subcollection get/delete rules');
 });
 
+test('UserWorkspaceProfile blueprint and rules validate optional subject durations', () => {
+  const userEntity = blueprint.entities.UserWorkspaceProfile;
+  assert.ok('durationMatematika' in userEntity.properties);
+  assert.ok('durationIpa' in userEntity.properties);
+  assert.ok('durationIps' in userEntity.properties);
+  assert.match(rulesSource, /durationMatematika/);
+  assert.match(rulesSource, /durationIpa/);
+  assert.match(rulesSource, /durationIps/);
+  assert.match(
+    rulesSource,
+    /hasOnly\(\[\s*'durationMatematika',\s*'durationIpa',\s*'durationIps',\s*'updatedAt'\s*\]\)/
+  );
+});
+
+

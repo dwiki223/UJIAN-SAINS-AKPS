@@ -3,17 +3,18 @@ import type { User } from 'firebase/auth';
 import {
   AlertCircle,
   CheckCircle2,
+  Clock,
   Cloud,
   Download,
   ExternalLink,
   Eye,
   FileSpreadsheet,
   FolderOpen,
-  KeyRound,
   Lock,
   LogOut,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   Table2,
@@ -37,12 +38,15 @@ import type {
 import { formatDuration } from '../utils/examLogic.ts';
 import {
   deleteRosterStudentFromFirestore,
+  deleteSubmissionFromFirestore,
+  deleteSubmissionsBatchFromFirestore,
   ensureTeacherWorkspaceProfile,
   loadTeacherFirestoreState,
   syncQuestionBankStateToFirestore,
   syncRosterToFirestore,
   syncSubmissionsToFirestore,
   updateRetakeSettingInFirestore,
+  updateSubjectDurationsInFirestore,
   type RosterSourceType,
 } from '../utils/firebaseSync.ts';
 import {
@@ -84,7 +88,18 @@ interface DashboardStats {
   totalViolations: number;
 }
 
-type TeacherTab = 'results' | 'roster' | 'questions';
+type TeacherTab = 'results' | 'roster' | 'questions' | 'durations';
+
+const DEFAULT_SUBJECT_DURATIONS: Record<SubjectId, number> = {
+  matematika: 45,
+  ipa: 60,
+  ips: 60,
+};
+
+type PendingDeleteScoreAction =
+  | { mode: 'single'; submission: ExamSubmission }
+  | { mode: 'selected'; ids: string[] }
+  | { mode: 'filtered'; subject: 'semua' | SubjectId; ids: string[] };
 
 type PendingWorkspaceExport =
   | {
@@ -99,6 +114,26 @@ type PendingWorkspaceExport =
       subjectFilter: 'semua' | SubjectId;
     };
 
+function buildDurationDraftFromSubjects(subjects: SubjectMeta[]): Record<SubjectId, string> {
+  const next: Record<SubjectId, string> = {
+    matematika: String(DEFAULT_SUBJECT_DURATIONS.matematika),
+    ipa: String(DEFAULT_SUBJECT_DURATIONS.ipa),
+    ips: String(DEFAULT_SUBJECT_DURATIONS.ips),
+  };
+  for (const subj of subjects) {
+    next[subj.id] = String(subj.durationMinutes);
+  }
+  return next;
+}
+
+function buildDurationsRecordFromSubjects(subjects: SubjectMeta[]): Record<SubjectId, number> {
+  const next: Record<SubjectId, number> = { ...DEFAULT_SUBJECT_DURATIONS };
+  for (const subj of subjects) {
+    next[subj.id] = subj.durationMinutes;
+  }
+  return next;
+}
+
 export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   teacherToken,
   onAuthenticated,
@@ -112,15 +147,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   onDisconnectGoogle,
   onQuestionsChanged,
 }) => {
-  const [authStatus, setAuthStatus] = useState<{
-    loading: boolean;
-    hasPasscode: boolean;
-    usesEnvPasscode: boolean;
-  }>({ loading: true, hasPasscode: true, usesEnvPasscode: false });
-  const [passcodeInput, setPasscodeInput] = useState('');
-  const [confirmPasscodeInput, setConfirmPasscodeInput] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
-  const [authSubmitting, setAuthSubmitting] = useState(false);
   const [googleSigningIn, setGoogleSigningIn] = useState(false);
 
   const [activeTab, setActiveTab] = useState<TeacherTab>('results');
@@ -161,6 +188,13 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   const [exporting, setExporting] = useState(false);
   const [selectedSubmission, setSelectedSubmission] = useState<ExamSubmission | null>(null);
 
+  // Admin score deletion mode
+  const [deleteScoreMode, setDeleteScoreMode] = useState(false);
+  const [selectedSubmissionIds, setSelectedSubmissionIds] = useState<string[]>([]);
+  const [pendingDeleteScores, setPendingDeleteScores] =
+    useState<PendingDeleteScoreAction | null>(null);
+  const [deletingScores, setDeletingScores] = useState(false);
+
   // Add student form
   const [newNis, setNewNis] = useState('');
   const [newName, setNewName] = useState('');
@@ -168,39 +202,22 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   const [newToken, setNewToken] = useState('');
   const [newAllowedSubject, setNewAllowedSubject] = useState<'semua' | SubjectId>('semua');
 
-  // Question bank state
+  // Question bank & duration state
   const [bankData, setBankData] = useState<{
     subjects: SubjectMeta[];
     questions: Record<SubjectId, Question[]>;
     editedBuiltinQuestions: Record<string, Question>;
     deletedBuiltinIds: string[];
   } | null>(null);
+  const [subjectDurationsDraft, setSubjectDurationsDraft] = useState<Record<SubjectId, string>>({
+    matematika: '45',
+    ipa: '60',
+    ips: '60',
+  });
+  const [savingDurations, setSavingDurations] = useState(false);
 
   useEffect(() => {
     return subscribeFirebaseConnection(setFirebaseConnState);
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    fetch('/api/teacher/auth-status')
-      .then((res) => res.json())
-      .then((data: { hasPasscode: boolean; usesEnvPasscode: boolean }) => {
-        if (active) {
-          setAuthStatus({
-            loading: false,
-            hasPasscode: Boolean(data.hasPasscode),
-            usesEnvPasscode: Boolean(data.usesEnvPasscode),
-          });
-        }
-      })
-      .catch(() => {
-        if (active) {
-          setAuthStatus({ loading: false, hasPasscode: true, usesEnvPasscode: false });
-        }
-      });
-    return () => {
-      active = false;
-    };
   }, []);
 
   const syncWithFirebaseAccount = useCallback(
@@ -211,8 +228,10 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         submissions: ExamSubmission[];
         allowRetake: boolean;
         isCustomRoster: boolean;
+        subjectDurations?: Partial<Record<SubjectId, number>>;
       },
       serverBankState: {
+        subjects: SubjectMeta[];
         questions: Record<SubjectId, Question[]>;
         editedBuiltinQuestions: Record<string, Question>;
         deletedBuiltinIds: string[];
@@ -263,6 +282,32 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           effectiveAllowRetake = fsState.allowRetake;
         }
 
+        // Restore subject durations from Firestore if server still uses defaults
+        const hasServerDurations =
+          serverData.subjectDurations && Object.keys(serverData.subjectDurations).length > 0;
+        if (!hasServerDurations && fsState.subjectDurations && Object.keys(fsState.subjectDurations).length > 0) {
+          const durRes = await fetch('/api/teacher/subjects/durations', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${activeServerToken}`,
+            },
+            body: JSON.stringify({ durations: fsState.subjectDurations }),
+          });
+          if (durRes.ok) {
+            const durData = (await durRes.json()) as { subjects: SubjectMeta[] };
+            setBankData((prev) => (prev ? { ...prev, subjects: durData.subjects } : prev));
+            setSubjectDurationsDraft(buildDurationDraftFromSubjects(durData.subjects));
+            onQuestionsChanged();
+          }
+        } else if (hasServerDurations && !fsState.subjectDurations && serverBankState) {
+          await updateSubjectDurationsInFirestore(
+            user,
+            buildDurationsRecordFromSubjects(serverBankState.subjects),
+            effectiveAllowRetake
+          );
+        }
+
         // Sync custom, edited built-in, and deleted built-in questions bi-directionally between Firestore and server store
         const hasCloudQuestionMutations =
           fsState.customQuestions.length > 0 ||
@@ -296,6 +341,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
               editedBuiltinQuestions: qSyncData.editedBuiltinQuestions || {},
               deletedBuiltinIds: qSyncData.deletedBuiltinIds || [],
             });
+            setSubjectDurationsDraft(buildDurationDraftFromSubjects(qSyncData.subjects));
             if (qSyncData.importedCount > 0) {
               onQuestionsChanged();
             }
@@ -384,6 +430,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       ]);
 
       let loadedBankState: {
+        subjects: SubjectMeta[];
         questions: Record<SubjectId, Question[]>;
         editedBuiltinQuestions: Record<string, Question>;
         deletedBuiltinIds: string[];
@@ -403,7 +450,9 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           editedBuiltinQuestions: editedMap,
           deletedBuiltinIds: deletedIds,
         });
+        setSubjectDurationsDraft(buildDurationDraftFromSubjects(qData.subjects));
         loadedBankState = {
+          subjects: qData.subjects,
           questions: qData.questions,
           editedBuiltinQuestions: editedMap,
           deletedBuiltinIds: deletedIds,
@@ -416,6 +465,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           submissions: ExamSubmission[];
           allowRetake: boolean;
           isCustomRoster: boolean;
+          subjectDurations?: Partial<Record<SubjectId, number>>;
           stats: DashboardStats;
         };
         setRoster(dash.roster);
@@ -480,55 +530,6 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       setStatusMessage({ type: 'error', text: msg });
     } finally {
       setGoogleSigningIn(false);
-    }
-  }
-
-  async function handleSetupOrLogin(e: React.FormEvent) {
-    e.preventDefault();
-    setAuthError(null);
-
-    if (!passcodeInput.trim()) {
-      setAuthError('Kode sandi wajib diisi.');
-      return;
-    }
-
-    if (!authStatus.hasPasscode) {
-      if (passcodeInput.trim().length < 4) {
-        setAuthError('Kode sandi minimal 4 karakter.');
-        return;
-      }
-      if (passcodeInput !== confirmPasscodeInput) {
-        setAuthError('Konfirmasi kode sandi tidak cocok.');
-        return;
-      }
-    }
-
-    setAuthSubmitting(true);
-    try {
-      const endpoint = authStatus.hasPasscode
-        ? '/api/teacher/login'
-        : '/api/teacher/setup-passcode';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: passcodeInput }),
-      });
-
-      const data = (await res.json()) as { token?: string; error?: string };
-      if (!res.ok || !data.token) {
-        setAuthError(data.error || 'Gagal masuk ke portal pengawas.');
-        setAuthSubmitting(false);
-        return;
-      }
-
-      setAuthStatus((prev) => ({ ...prev, hasPasscode: true }));
-      setPasscodeInput('');
-      setConfirmPasscodeInput('');
-      onAuthenticated(data.token);
-    } catch {
-      setAuthError('Gagal terhubung ke server.');
-    } finally {
-      setAuthSubmitting(false);
     }
   }
 
@@ -817,6 +818,219 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     }
   }
 
+  async function handleConfirmDeleteScores() {
+    if (!teacherToken || !pendingDeleteScores) return;
+    setDeletingScores(true);
+    setStatusMessage(null);
+
+    const targetIds =
+      pendingDeleteScores.mode === 'single'
+        ? [pendingDeleteScores.submission.id]
+        : pendingDeleteScores.ids;
+
+    try {
+      if (pendingDeleteScores.mode === 'single') {
+        const res = await fetch(
+          `/api/teacher/submissions/${encodeURIComponent(pendingDeleteScores.submission.id)}`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${teacherToken}` },
+          }
+        );
+        if (!res.ok && res.status !== 404) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(data.error || 'Gagal menghapus nilai siswa.');
+        }
+      } else {
+        const res = await fetch('/api/teacher/submissions/bulk-delete', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${teacherToken}`,
+          },
+          body: JSON.stringify({ ids: targetIds }),
+        });
+        if (!res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(data.error || 'Gagal menghapus daftar nilai siswa.');
+        }
+      }
+
+      const deletedSet = new Set(targetIds);
+      const remaining = submissions.filter((sub) => !deletedSet.has(sub.id));
+      setSubmissions(remaining);
+      setSelectedSubmissionIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+      if (selectedSubmission && deletedSet.has(selectedSubmission.id)) {
+        setSelectedSubmission(null);
+      }
+
+      const nextCount = remaining.length;
+      const nextAvg =
+        nextCount > 0
+          ? Math.round((remaining.reduce((sum, s) => sum + s.score, 0) / nextCount) * 10) / 10
+          : 0;
+      const nextViol = remaining.reduce((sum, s) => sum + s.violationCount, 0);
+      setStats((prev) => ({
+        ...prev,
+        totalSubmissions: nextCount,
+        averageScore: nextAvg,
+        totalViolations: nextViol,
+      }));
+
+      if (firebaseUser && firebaseUser.emailVerified) {
+        try {
+          if (targetIds.length === 1) {
+            await deleteSubmissionFromFirestore(firebaseUser.uid, targetIds[0]);
+          } else {
+            await deleteSubmissionsBatchFromFirestore(firebaseUser.uid, targetIds);
+          }
+          await ensureTeacherWorkspaceProfile(firebaseUser, {
+            allowRetake,
+            totalRosterCount: roster.length,
+            totalSubmissionsCount: nextCount,
+          });
+          setLastSyncedAt(new Date().toISOString());
+          setFirebaseSyncError(null);
+        } catch (err) {
+          setFirebaseSyncError(formatFirestoreErrorMessage(err));
+        }
+      }
+
+      setStatusMessage({
+        type: 'success',
+        text:
+          pendingDeleteScores.mode === 'single'
+            ? `Nilai ujian ${pendingDeleteScores.submission.studentName} berhasil dihapus.`
+            : `${targetIds.length} data nilai ujian berhasil dihapus.`,
+      });
+      setPendingDeleteScores(null);
+    } catch (err) {
+      setStatusMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menghapus data nilai ujian.',
+      });
+    } finally {
+      setDeletingScores(false);
+    }
+  }
+
+  async function handleSaveSubjectDurations(e: React.FormEvent) {
+    e.preventDefault();
+    if (!teacherToken) return;
+    setStatusMessage(null);
+
+    const parsed: Record<SubjectId, number> = { ...DEFAULT_SUBJECT_DURATIONS };
+    for (const subj of ['matematika', 'ipa', 'ips'] as const) {
+      const num = Number(subjectDurationsDraft[subj]);
+      if (!Number.isFinite(num) || num < 1 || num > 300) {
+        setStatusMessage({
+          type: 'error',
+          text: `Durasi ${subj.toUpperCase()} harus berupa angka 1 hingga 300 menit.`,
+        });
+        return;
+      }
+      parsed[subj] = Math.round(num);
+    }
+
+    setSavingDurations(true);
+    try {
+      const res = await fetch('/api/teacher/subjects/durations', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${teacherToken}`,
+        },
+        body: JSON.stringify({ durations: parsed }),
+      });
+      const data = (await res.json()) as {
+        subjects?: SubjectMeta[];
+        error?: string;
+      };
+      if (!res.ok || !data.subjects) {
+        throw new Error(data.error || 'Gagal menyimpan pengaturan waktu mata pelajaran.');
+      }
+
+      setBankData((prev) => (prev ? { ...prev, subjects: data.subjects! } : prev));
+      setSubjectDurationsDraft(buildDurationDraftFromSubjects(data.subjects));
+      onQuestionsChanged();
+
+      if (firebaseUser && firebaseUser.emailVerified) {
+        try {
+          await updateSubjectDurationsInFirestore(firebaseUser, parsed, allowRetake);
+          setLastSyncedAt(new Date().toISOString());
+          setFirebaseSyncError(null);
+        } catch (err) {
+          setFirebaseSyncError(formatFirestoreErrorMessage(err));
+        }
+      }
+
+      setStatusMessage({
+        type: 'success',
+        text: 'Pengaturan waktu pengerjaan setiap mata pelajaran berhasil diperbarui.',
+      });
+    } catch (err) {
+      setStatusMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menyimpan pengaturan waktu.',
+      });
+    } finally {
+      setSavingDurations(false);
+    }
+  }
+
+  async function handleResetSubjectDurations() {
+    if (!teacherToken) return;
+    setSavingDurations(true);
+    setStatusMessage(null);
+    try {
+      const res = await fetch('/api/teacher/subjects/durations', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${teacherToken}`,
+        },
+        body: JSON.stringify({ reset: true }),
+      });
+      const data = (await res.json()) as {
+        subjects?: SubjectMeta[];
+        error?: string;
+      };
+      if (!res.ok || !data.subjects) {
+        throw new Error(data.error || 'Gagal mereset pengaturan waktu mata pelajaran.');
+      }
+
+      setBankData((prev) => (prev ? { ...prev, subjects: data.subjects! } : prev));
+      setSubjectDurationsDraft(buildDurationDraftFromSubjects(data.subjects));
+      onQuestionsChanged();
+
+      if (firebaseUser && firebaseUser.emailVerified) {
+        try {
+          await updateSubjectDurationsInFirestore(
+            firebaseUser,
+            DEFAULT_SUBJECT_DURATIONS,
+            allowRetake
+          );
+          setLastSyncedAt(new Date().toISOString());
+          setFirebaseSyncError(null);
+        } catch (err) {
+          setFirebaseSyncError(formatFirestoreErrorMessage(err));
+        }
+      }
+
+      setStatusMessage({
+        type: 'success',
+        text: 'Durasi seluruh mata pelajaran dikembalikan ke default (45 / 60 / 60 menit).',
+      });
+    } catch (err) {
+      setStatusMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal mereset durasi mata pelajaran.',
+      });
+    } finally {
+      setSavingDurations(false);
+    }
+  }
+
   async function handleManualFirebaseSync() {
     if (!firebaseUser || !teacherToken) return;
     setStatusMessage(null);
@@ -838,6 +1052,11 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       );
       await syncSubmissionsToFirestore(firebaseUser, submissions);
       if (bankData) {
+        await updateSubjectDurationsInFirestore(
+          firebaseUser,
+          buildDurationsRecordFromSubjects(bankData.subjects),
+          allowRetake
+        );
         const customQs = Object.values(bankData.questions)
           .flat()
           .filter((q) => q.sourceType && q.sourceType !== 'builtin');
@@ -854,7 +1073,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       setLastSyncedAt(new Date().toISOString());
       setStatusMessage({
         type: 'success',
-        text: 'Seluruh daftar token, perubahan bank soal & hasil nilai berhasil disinkronkan ke Firebase Firestore.',
+        text: 'Seluruh daftar token, pengaturan waktu, bank soal & hasil nilai berhasil disinkronkan ke Firebase Firestore.',
       });
     } catch (err) {
       const msg = formatFirestoreErrorMessage(err);
@@ -967,7 +1186,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     }
   }
 
-  // Render First-Run Setup or Login if not authenticated
+  // Google-only authentication screen for Portal Pengawas
   if (!teacherToken) {
     const combinedAuthError = authError || googleAuthError;
     return (
@@ -978,15 +1197,9 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
               <Lock className="h-5 w-5 text-blue-700" />
             </div>
             <div>
-              <h1 className="text-lg font-bold text-slate-950">
-                {authStatus.loading
-                  ? 'Memeriksa Akses Pengawas...'
-                  : authStatus.hasPasscode
-                  ? 'Masuk Portal Pengawas'
-                  : 'Atur Kode Sandi Pengawas'}
-              </h1>
+              <h1 className="text-lg font-bold text-slate-950">Masuk Portal Pengawas</h1>
               <p className="text-xs text-slate-500">
-                Hubungkan akun Google (Drive/Sheets &amp; Firebase) atau masuk dengan kode sandi.
+                Masuk dengan akun Google Anda (Drive/Sheets &amp; Firebase) untuk mengelola ujian.
               </p>
             </div>
           </div>
@@ -1023,9 +1236,9 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
               />
             )}
 
-            <p className="text-[11px] leading-relaxed text-slate-500 text-center">
-              Masuk dengan Google untuk menyinkronkan data ke Firebase Firestore serta membaca &amp;
-              menyimpan Excel/Sheets di Google Drive Anda.
+            <p className="text-center text-[11px] leading-relaxed text-slate-500">
+              Akses Portal Pengawas dilindungi verifikasi akun Google untuk menyinkronkan data ke
+              Firebase Firestore serta membaca dan menyimpan Excel/Sheets di Google Drive Anda.
             </p>
 
             {combinedAuthError && (
@@ -1051,84 +1264,6 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
               </div>
             )}
           </div>
-
-          <div className="relative my-6">
-            <div className="absolute inset-0 flex items-center" aria-hidden="true">
-              <div className="w-full border-t border-slate-200" />
-            </div>
-            <div className="relative flex justify-center text-xs">
-              <span className="bg-white px-2.5 text-slate-400">
-                atau gunakan kode sandi lokal
-              </span>
-            </div>
-          </div>
-
-          {!authStatus.loading && (
-            <form onSubmit={handleSetupOrLogin} className="space-y-4">
-              {authStatus.usesEnvPasscode && (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-[11px] leading-relaxed text-slate-600">
-                  Kode sandi lokal dikelola melalui konfigurasi server. Disarankan masuk langsung
-                  menggunakan tombol <strong className="text-slate-800">Sign in with Google</strong>{' '}
-                  di atas jika Anda belum menerima kode sandi khusus.
-                </div>
-              )}
-
-              <div>
-                <label
-                  htmlFor="proctor-passcode"
-                  className="block text-sm font-semibold text-slate-800"
-                >
-                  {authStatus.hasPasscode ? 'Kode Sandi Pengawas' : 'Buat Kode Sandi Baru'}
-                </label>
-                <div className="relative mt-1.5">
-                  <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                  <input
-                    id="proctor-passcode"
-                    type="password"
-                    value={passcodeInput}
-                    onChange={(e) => setPasscodeInput(e.target.value)}
-                    placeholder={
-                      authStatus.hasPasscode
-                        ? 'Masukkan kode sandi pengawas'
-                        : 'Minimal 4 karakter'
-                    }
-                    className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pl-10 pr-3 text-sm text-slate-900 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
-                  />
-                </div>
-              </div>
-
-              {!authStatus.hasPasscode && (
-                <div>
-                  <label
-                    htmlFor="proctor-passcode-confirm"
-                    className="block text-sm font-semibold text-slate-800"
-                  >
-                    Ulangi Kode Sandi
-                  </label>
-                  <input
-                    id="proctor-passcode-confirm"
-                    type="password"
-                    value={confirmPasscodeInput}
-                    onChange={(e) => setConfirmPasscodeInput(e.target.value)}
-                    placeholder="Ketik ulang kode sandi"
-                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
-                  />
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={authSubmitting}
-                className="w-full rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors"
-              >
-                {authSubmitting
-                  ? 'Memproses...'
-                  : authStatus.hasPasscode
-                  ? 'Buka Portal Pengawas'
-                  : 'Simpan Kode Sandi & Masuk'}
-              </button>
-            </form>
-          )}
         </div>
       </main>
     );
@@ -1413,6 +1548,20 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
             Bank Soal &amp; Kunci (
             {bankData ? bankData.subjects.reduce((sum, s) => sum + s.questionCount, 0) : 87})
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'durations'}
+            onClick={() => setActiveTab('durations')}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-3.5 py-2 text-xs font-semibold ${
+              activeTab === 'durations'
+                ? 'bg-white text-blue-700 shadow-sm'
+                : 'text-slate-600 hover:text-slate-950'
+            }`}
+          >
+            <Clock className="h-3.5 w-3.5" />
+            <span>Pengaturan Waktu</span>
+          </button>
         </div>
 
         <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
@@ -1441,35 +1590,135 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
               />
             </div>
 
-            <div className="flex items-center gap-1 rounded-lg bg-slate-200/70 p-1">
-              {(
-                [
-                  { id: 'semua', label: 'Semua Mapel' },
-                  { id: 'matematika', label: 'Matematika' },
-                  { id: 'ipa', label: 'IPA' },
-                  { id: 'ips', label: 'IPS' },
-                ] as const
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setSubjectFilter(item.id)}
-                  className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold ${
-                    subjectFilter === item.id
-                      ? 'bg-white text-slate-950 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-950'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center gap-1 rounded-lg bg-slate-200/70 p-1">
+                {(
+                  [
+                    { id: 'semua', label: 'Semua Mapel' },
+                    { id: 'matematika', label: 'Matematika' },
+                    { id: 'ipa', label: 'IPA' },
+                    { id: 'ips', label: 'IPS' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setSubjectFilter(item.id)}
+                    className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold ${
+                      subjectFilter === item.id
+                        ? 'bg-white text-slate-950 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-950'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteScoreMode((prev) => !prev);
+                  setSelectedSubmissionIds([]);
+                }}
+                aria-pressed={deleteScoreMode}
+                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                  deleteScoreMode
+                    ? 'border-red-300 bg-red-600 text-white hover:bg-red-700'
+                    : 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
+                }`}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>{deleteScoreMode ? 'Selesai Mode Hapus' : 'Mode Hapus Nilai'}</span>
+              </button>
             </div>
           </div>
+
+          {deleteScoreMode && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50/90 px-4 py-3 text-xs">
+              <div className="flex items-center gap-2 text-red-900">
+                <Trash2 className="h-4 w-4 text-red-700 shrink-0" />
+                <span>
+                  <strong>Mode Penghapusan Nilai Aktif</strong> · Dipilih:{' '}
+                  <strong className="font-mono">{selectedSubmissionIds.length}</strong> dari{' '}
+                  <strong className="font-mono">{filteredSubmissions.length}</strong> baris tampil
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={filteredSubmissions.length === 0}
+                  onClick={() => {
+                    const visibleIds = filteredSubmissions.map((s) => s.id);
+                    const allSelected =
+                      visibleIds.length > 0 &&
+                      visibleIds.every((id) => selectedSubmissionIds.includes(id));
+                    setSelectedSubmissionIds(allSelected ? [] : visibleIds);
+                  }}
+                  className="rounded-lg border border-red-200 bg-white px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  {filteredSubmissions.length > 0 &&
+                  filteredSubmissions.every((s) => selectedSubmissionIds.includes(s.id))
+                    ? 'Batal Pilih Semua'
+                    : `Pilih Semua (${filteredSubmissions.length})`}
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedSubmissionIds.length === 0}
+                  onClick={() =>
+                    setPendingDeleteScores({
+                      mode: 'selected',
+                      ids: selectedSubmissionIds,
+                    })
+                  }
+                  className="rounded-lg bg-red-700 px-3 py-1.5 font-semibold text-white hover:bg-red-800 disabled:opacity-50"
+                >
+                  Hapus Terpilih ({selectedSubmissionIds.length})
+                </button>
+                <button
+                  type="button"
+                  disabled={filteredSubmissions.length === 0}
+                  onClick={() =>
+                    setPendingDeleteScores({
+                      mode: 'filtered',
+                      subject: subjectFilter,
+                      ids: filteredSubmissions.map((s) => s.id),
+                    })
+                  }
+                  className="rounded-lg border border-red-300 bg-white px-3 py-1.5 font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                >
+                  {subjectFilter === 'semua'
+                    ? `Hapus Semua (${filteredSubmissions.length})`
+                    : `Hapus Mapel ${subjectFilter.toUpperCase()} (${filteredSubmissions.length})`}
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
               <thead className="bg-slate-50 text-slate-600">
                 <tr>
+                  {deleteScoreMode && (
+                    <th className="w-10 px-3 py-3 text-center">
+                      <input
+                        type="checkbox"
+                        aria-label="Pilih semua nilai siswa yang tampil"
+                        checked={
+                          filteredSubmissions.length > 0 &&
+                          filteredSubmissions.every((s) => selectedSubmissionIds.includes(s.id))
+                        }
+                        onChange={() => {
+                          const visibleIds = filteredSubmissions.map((s) => s.id);
+                          const allSelected =
+                            visibleIds.length > 0 &&
+                            visibleIds.every((id) => selectedSubmissionIds.includes(id));
+                          setSelectedSubmissionIds(allSelected ? [] : visibleIds);
+                        }}
+                        className="h-4 w-4 rounded border-slate-300 text-red-700 focus:ring-red-700"
+                      />
+                    </th>
+                  )}
                   <th className="px-4 py-3 font-semibold">NIS</th>
                   <th className="px-4 py-3 font-semibold">Nama Siswa</th>
                   <th className="px-4 py-3 font-semibold">Kelas</th>
@@ -1485,69 +1734,114 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
               <tbody className="divide-y divide-slate-200">
                 {loadingDashboard ? (
                   <tr>
-                    <td colSpan={10} className="px-4 py-8 text-center text-slate-500">
+                    <td
+                      colSpan={deleteScoreMode ? 11 : 10}
+                      className="px-4 py-8 text-center text-slate-500"
+                    >
                       Memuat data laporan...
                     </td>
                   </tr>
                 ) : filteredSubmissions.length === 0 ? (
                   <tr>
-                    <td colSpan={10} className="px-4 py-10 text-center text-slate-500">
+                    <td
+                      colSpan={deleteScoreMode ? 11 : 10}
+                      className="px-4 py-10 text-center text-slate-500"
+                    >
                       Belum ada hasil ujian yang masuk. Siswa dapat langsung masuk melalui Portal
                       Siswa menggunakan token.
                     </td>
                   </tr>
                 ) : (
-                  filteredSubmissions.map((sub) => (
-                    <tr key={sub.id} className="hover:bg-slate-50/80">
-                      <td className="px-4 py-3 font-mono text-slate-700 tabular-nums">
-                        {sub.nis}
-                      </td>
-                      <td className="px-4 py-3 font-semibold text-slate-900">
-                        {sub.studentName}
-                      </td>
-                      <td className="px-4 py-3 text-slate-600">{sub.className}</td>
-                      <td className="px-4 py-3 text-slate-700">{sub.subjectName}</td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
-                        {sub.correctCount}/{sub.totalQuestions}
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono font-bold tabular-nums text-slate-950">
-                        {sub.score}
-                      </td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`font-semibold ${
-                            sub.passed ? 'text-emerald-700' : 'text-red-700'
-                          }`}
-                        >
-                          {sub.passed ? 'Tuntas' : 'Belum Tuntas'}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums">
-                        <span
-                          className={
-                            sub.violationCount > 0
-                              ? 'font-semibold text-red-700'
-                              : 'text-slate-600'
-                          }
-                        >
-                          {sub.violationCount}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-600">
-                        {formatDuration(sub.durationSeconds)}
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedSubmission(sub)}
-                          className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline"
-                        >
-                          <Eye className="h-3.5 w-3.5" />
-                          <span>Detail</span>
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                  filteredSubmissions.map((sub) => {
+                    const isChecked = selectedSubmissionIds.includes(sub.id);
+                    return (
+                      <tr
+                        key={sub.id}
+                        className={
+                          isChecked ? 'bg-red-50/50 hover:bg-red-50' : 'hover:bg-slate-50/80'
+                        }
+                      >
+                        {deleteScoreMode && (
+                          <td className="px-3 py-3 text-center">
+                            <input
+                              type="checkbox"
+                              aria-label={`Pilih nilai ${sub.studentName}`}
+                              checked={isChecked}
+                              onChange={() => {
+                                setSelectedSubmissionIds((prev) =>
+                                  prev.includes(sub.id)
+                                    ? prev.filter((id) => id !== sub.id)
+                                    : [...prev, sub.id]
+                                );
+                              }}
+                              className="h-4 w-4 rounded border-slate-300 text-red-700 focus:ring-red-700"
+                            />
+                          </td>
+                        )}
+                        <td className="px-4 py-3 font-mono text-slate-700 tabular-nums">
+                          {sub.nis}
+                        </td>
+                        <td className="px-4 py-3 font-semibold text-slate-900">
+                          {sub.studentName}
+                        </td>
+                        <td className="px-4 py-3 text-slate-600">{sub.className}</td>
+                        <td className="px-4 py-3 text-slate-700">{sub.subjectName}</td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700">
+                          {sub.correctCount}/{sub.totalQuestions}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono font-bold tabular-nums text-slate-950">
+                          {sub.score}
+                        </td>
+                        <td className="px-4 py-3">
+                          <span
+                            className={`font-semibold ${
+                              sub.passed ? 'text-emerald-700' : 'text-red-700'
+                            }`}
+                          >
+                            {sub.passed ? 'Tuntas' : 'Belum Tuntas'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums">
+                          <span
+                            className={
+                              sub.violationCount > 0
+                                ? 'font-semibold text-red-700'
+                                : 'text-slate-600'
+                            }
+                          >
+                            {sub.violationCount}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-600">
+                          {formatDuration(sub.durationSeconds)}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <div className="inline-flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedSubmission(sub)}
+                              className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              <span>Detail</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPendingDeleteScores({ mode: 'single', submission: sub })
+                              }
+                              aria-label={`Hapus nilai ${sub.studentName}`}
+                              title="Hapus nilai ini"
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-1 font-semibold text-red-700 hover:bg-red-50"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              {deleteScoreMode && <span>Hapus</span>}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1770,6 +2064,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                 editedBuiltinQuestions ?? prev?.editedBuiltinQuestions ?? {},
               deletedBuiltinIds: deletedBuiltinIds ?? prev?.deletedBuiltinIds ?? [],
             }));
+            setSubjectDurationsDraft(buildDurationDraftFromSubjects(subjects));
             onQuestionsChanged();
           }}
           onStatus={(msg) => setStatusMessage(msg)}
@@ -1779,6 +2074,242 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           }}
           onFirebaseError={(msg) => setFirebaseSyncError(msg)}
         />
+      )}
+
+      {/* Tab 4: Subject Exam Duration Settings */}
+      {activeTab === 'durations' && (
+        <section className="mt-6 space-y-5" aria-label="Pengaturan waktu mata pelajaran">
+          <div className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
+            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-950">
+                  Pengaturan Waktu Pengerjaan per Mata Pelajaran
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                  Atur batas waktu ujian (1 – 300 menit) untuk setiap mata pelajaran. Perubahan
+                  berlaku langsung pada hitung mundur siswa dan tersinkron ke Firebase Firestore.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={savingDurations}
+                onClick={() => void handleResetSubjectDurations()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Reset Default (45 / 60 / 60)</span>
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveSubjectDurations} className="mt-5 space-y-5">
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                {(bankData?.subjects || [
+                  {
+                    id: 'matematika' as SubjectId,
+                    name: 'Matematika',
+                    description: 'Bilangan, aljabar, geometri, statistika & peluang SMP.',
+                    durationMinutes: 45,
+                    questionCount: 21,
+                    passingScore: 75,
+                  },
+                  {
+                    id: 'ipa' as SubjectId,
+                    name: 'IPA',
+                    description: 'Pengukuran, energi, tata surya, biologi & gaya SMP.',
+                    durationMinutes: 60,
+                    questionCount: 26,
+                    passingScore: 75,
+                  },
+                  {
+                    id: 'ips' as SubjectId,
+                    name: 'IPS',
+                    description: 'Geografi, ekonomi, perubahan sosial & globalisasi SMP.',
+                    durationMinutes: 60,
+                    questionCount: 40,
+                    passingScore: 75,
+                  },
+                ]).map((subj) => {
+                  const draftVal = subjectDurationsDraft[subj.id];
+                  return (
+                    <div
+                      key={subj.id}
+                      className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-4"
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="text-sm font-bold text-slate-950">{subj.name}</h3>
+                          <span className="font-mono text-xs font-semibold text-blue-700">
+                            {subj.questionCount} soal
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                          {subj.description}
+                        </p>
+                      </div>
+
+                      <div className="mt-4 space-y-2.5 border-t border-slate-200 pt-3">
+                        <div className="flex items-center justify-between text-[11px] text-slate-500">
+                          <span>Aktif saat ini:</span>
+                          <strong className="font-mono text-slate-800">
+                            {subj.durationMinutes} menit
+                          </strong>
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor={`duration-${subj.id}`}
+                            className="block text-xs font-semibold text-slate-800"
+                          >
+                            Durasi Baru (menit)
+                          </label>
+                          <div className="mt-1 flex items-center gap-2">
+                            <input
+                              id={`duration-${subj.id}`}
+                              type="number"
+                              min={1}
+                              max={300}
+                              step={1}
+                              value={draftVal}
+                              onChange={(e) =>
+                                setSubjectDurationsDraft((prev) => ({
+                                  ...prev,
+                                  [subj.id]: e.target.value,
+                                }))
+                              }
+                              aria-label={`Durasi ${subj.name} dalam menit`}
+                              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm font-semibold text-slate-900 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
+                              required
+                            />
+                            <span className="text-xs font-medium text-slate-500 shrink-0">
+                              menit
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {[30, 45, 60, 90, 120].map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() =>
+                                setSubjectDurationsDraft((prev) => ({
+                                  ...prev,
+                                  [subj.id]: String(preset),
+                                }))
+                              }
+                              className={`rounded-md border px-2 py-1 font-mono text-[11px] font-semibold transition-colors ${
+                                draftVal === String(preset)
+                                  ? 'border-blue-700 bg-blue-700 text-white'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                              }`}
+                            >
+                              {preset}m
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
+                <p className="text-xs text-slate-500">
+                  Nilai durasi yang valid antara 1 hingga 300 menit per mata pelajaran.
+                </p>
+                <button
+                  type="submit"
+                  disabled={savingDurations}
+                  className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors"
+                >
+                  <Clock className="h-4 w-4" />
+                  <span>{savingDurations ? 'Menyimpan...' : 'Simpan Pengaturan Waktu'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </section>
+      )}
+
+      {/* Confirmation Modal for Deleting Student Scores */}
+      {pendingDeleteScores && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-scores-modal-title"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-red-50 text-red-700">
+                <Trash2 className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 id="delete-scores-modal-title" className="text-base font-bold text-slate-950">
+                  Konfirmasi Penghapusan Nilai Ujian
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                  {pendingDeleteScores.mode === 'single' ? (
+                    <>
+                      Apakah Anda yakin ingin menghapus hasil nilai ujian{' '}
+                      <strong className="text-slate-900">
+                        {pendingDeleteScores.submission.studentName}
+                      </strong>{' '}
+                      ({pendingDeleteScores.submission.subjectName}, nilai{' '}
+                      <strong className="font-mono text-slate-900">
+                        {pendingDeleteScores.submission.score}
+                      </strong>
+                      )?
+                    </>
+                  ) : pendingDeleteScores.mode === 'selected' ? (
+                    <>
+                      Apakah Anda yakin ingin menghapus{' '}
+                      <strong className="font-mono text-slate-900">
+                        {pendingDeleteScores.ids.length}
+                      </strong>{' '}
+                      data nilai siswa yang dipilih?
+                    </>
+                  ) : (
+                    <>
+                      Apakah Anda yakin ingin menghapus seluruh{' '}
+                      <strong className="font-mono text-slate-900">
+                        {pendingDeleteScores.ids.length}
+                      </strong>{' '}
+                      data nilai ujian{' '}
+                      {pendingDeleteScores.subject === 'semua'
+                        ? 'yang sedang tampil'
+                        : `pada mata pelajaran ${pendingDeleteScores.subject.toUpperCase()}`}
+                      ?
+                    </>
+                  )}
+                </p>
+                <p className="mt-2 text-[11px] text-red-700">
+                  Tindakan ini menghapus data nilai dari server dan arsip Firebase Firestore Anda.
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-6 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deletingScores}
+                onClick={() => setPendingDeleteScores(null)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={deletingScores}
+                onClick={() => void handleConfirmDeleteScores()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-700 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>{deletingScores ? 'Menghapus...' : 'Ya, Hapus Nilai'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Submission & Violation Detail Modal */}

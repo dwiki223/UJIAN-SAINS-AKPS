@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Question, SubjectId } from '../types/exam.ts';
+import { SUBJECTS } from '../data/questions.ts';
 import { gradeExamSubmission } from './examLogic.ts';
 import {
   applyQuestionDelete,
   applyQuestionEdit,
   buildMergedQuestionsForSubject,
+  buildMergedSubjectsMeta,
+  sanitizeDurationMinutes,
   type QuestionBankMutationState,
 } from './questionBank.ts';
 
@@ -115,3 +118,32 @@ test('applyQuestionDelete deletes built-in and custom questions, renumbers, and 
   assert.equal(delLast.ok, false);
   if (!delLast.ok) assert.equal(delLast.status, 400);
 });
+
+test('buildMergedSubjectsMeta applies custom durations and falls back for invalid bounds', () => {
+  const emptyState: QuestionBankMutationState = {
+    customQuestions: [],
+    editedBuiltinQuestions: {},
+    deletedBuiltinIds: [],
+  };
+
+  assert.equal(sanitizeDurationMinutes(90, 45), 90);
+  assert.equal(sanitizeDurationMinutes(0, 45), 45);
+  assert.equal(sanitizeDurationMinutes(301, 60), 60);
+  assert.equal(sanitizeDurationMinutes(NaN, 60), 60);
+
+  const merged = buildMergedSubjectsMeta(SUBJECTS, SAMPLE_BUILTIN, emptyState, {
+    matematika: 90,
+    ipa: 35,
+    ips: 999,
+  });
+
+  const mtk = merged.find((s) => s.id === 'matematika')!;
+  const ipa = merged.find((s) => s.id === 'ipa')!;
+  const ips = merged.find((s) => s.id === 'ips')!;
+  assert.equal(mtk.durationMinutes, 90);
+  assert.equal(mtk.questionCount, 2);
+  assert.equal(ipa.durationMinutes, 35);
+  assert.equal(ipa.questionCount, 1);
+  assert.equal(ips.durationMinutes, 60);
+});
+

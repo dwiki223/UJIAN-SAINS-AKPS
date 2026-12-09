@@ -40,8 +40,9 @@ export const RulesModal: React.FC<RulesModalProps> = ({ open, onClose }) => {
             <strong>Token Ujian</strong> pada daftar peserta (Excel).
           </li>
           <li>
-            Saat ujian dimulai, sistem mengaktifkan <strong>pengunci layar (Fullscreen Lock)</strong>{' '}
-            dan memblokir klik kanan, salin-tempel (copy/paste), serta pintasan inspeksi peramban.
+            Saat ujian dimulai, sistem mengaktifkan <strong>pengunci layar (Fullscreen Lock)</strong>,
+            menahan <strong>keyboard visual</strong> pada tablet/HP, serta memblokir klik kanan,
+            salin-tempel (copy/paste), dan pintasan inspeksi peramban.
           </li>
           <li>
             Keluar dari layar penuh, berpindah tab, atau berpindah jendela aplikasi tercatat sebagai{' '}

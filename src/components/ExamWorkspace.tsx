@@ -11,8 +11,16 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import type { ExamSubmission, OptionKey, ViolationType } from '../types/exam.ts';
-import { formatDuration } from '../utils/examLogic.ts';
+import { formatDuration, isVirtualKeyboardVisible } from '../utils/examLogic.ts';
 import type { StartedExamPayload } from './StudentPortal.tsx';
+
+interface NavigatorWithVirtualKeyboard extends Navigator {
+  virtualKeyboard?: {
+    overlaysContent: boolean;
+    hide: () => void;
+    show?: () => void;
+  };
+}
 
 interface ExamWorkspaceProps {
   exam: StartedExamPayload;
@@ -32,6 +40,7 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({ exam, onFinished }
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(Boolean(document.fullscreenElement));
+  const [keyboardHeldNotice, setKeyboardHeldNotice] = useState(false);
 
   const answersRef = useRef(answers);
   answersRef.current = answers;
@@ -39,6 +48,41 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({ exam, onFinished }
   const isSubmittedRef = useRef(false);
   const hasEnteredFullscreenRef = useRef(Boolean(document.fullscreenElement));
   const lastViolationTimeRef = useRef(0);
+  const examRootRef = useRef<HTMLDivElement | null>(null);
+  const baselineViewportHeightRef = useRef<number>(
+    typeof window !== 'undefined'
+      ? window.visualViewport?.height || window.innerHeight
+      : 0
+  );
+
+  const suppressVisualKeyboard = useCallback(() => {
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      (active.tagName === 'INPUT' ||
+        active.tagName === 'TEXTAREA' ||
+        active.tagName === 'SELECT' ||
+        active.isContentEditable)
+    ) {
+      active.blur();
+    }
+
+    const nav = navigator as NavigatorWithVirtualKeyboard;
+    if (nav.virtualKeyboard) {
+      try {
+        nav.virtualKeyboard.overlaysContent = true;
+        nav.virtualKeyboard.hide();
+      } catch {
+        // Ignore unsupported browser VirtualKeyboard calls
+      }
+    }
+
+    try {
+      window.getSelection()?.removeAllRanges();
+    } catch {
+      // Ignore selection clear error
+    }
+  }, []);
 
   const submitExamToServer = useCallback(
     async (autoSubmittedByLock: boolean) => {
@@ -141,6 +185,86 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({ exam, onFinished }
     return () => window.clearInterval(interval);
   }, [submitExamToServer]);
 
+  // Hold/block visual keyboard on tablets and phones during fullscreen exam mode
+  useEffect(() => {
+    const rootEl = document.documentElement;
+    const prevPolicy = rootEl.getAttribute('virtualkeyboardpolicy');
+    rootEl.setAttribute('virtualkeyboardpolicy', 'manual');
+    suppressVisualKeyboard();
+
+    const handleFocusIn = (e: FocusEvent) => {
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        target.blur();
+        suppressVisualKeyboard();
+        setKeyboardHeldNotice(true);
+        window.setTimeout(() => setKeyboardHeldNotice(false), 3000);
+      }
+    };
+
+    const handleSelectStart = (e: Event) => {
+      e.preventDefault();
+    };
+
+    const handleVisualViewportChange = () => {
+      const vv = window.visualViewport;
+      if (!vv) return;
+
+      if (!isVirtualKeyboardVisible(vv.height, baselineViewportHeightRef.current)) {
+        if (vv.height > baselineViewportHeightRef.current) {
+          baselineViewportHeightRef.current = vv.height;
+        }
+        return;
+      }
+
+      // Soft keyboard appeared on tablet/phone: immediately suppress & hold fullscreen layout
+      suppressVisualKeyboard();
+      window.scrollTo(0, 0);
+      examRootRef.current?.focus({ preventScroll: true });
+      setKeyboardHeldNotice(true);
+      window.setTimeout(() => setKeyboardHeldNotice(false), 3000);
+    };
+
+    const handleOrientationChange = () => {
+      window.setTimeout(() => {
+        baselineViewportHeightRef.current =
+          window.visualViewport?.height || window.innerHeight;
+        suppressVisualKeyboard();
+      }, 250);
+    };
+
+    document.addEventListener('focusin', handleFocusIn, true);
+    document.addEventListener('selectstart', handleSelectStart);
+    window.visualViewport?.addEventListener('resize', handleVisualViewportChange);
+    window.addEventListener('orientationchange', handleOrientationChange);
+
+    return () => {
+      document.removeEventListener('focusin', handleFocusIn, true);
+      document.removeEventListener('selectstart', handleSelectStart);
+      window.visualViewport?.removeEventListener('resize', handleVisualViewportChange);
+      window.removeEventListener('orientationchange', handleOrientationChange);
+      const nav = navigator as NavigatorWithVirtualKeyboard;
+      if (nav.virtualKeyboard) {
+        try {
+          nav.virtualKeyboard.overlaysContent = false;
+        } catch {
+          // Ignore
+        }
+      }
+      if (prevPolicy === null) {
+        rootEl.removeAttribute('virtualkeyboardpolicy');
+      } else {
+        rootEl.setAttribute('virtualkeyboardpolicy', prevPolicy);
+      }
+    };
+  }, [suppressVisualKeyboard]);
+
   // Anti-cheat screen lock listeners
   useEffect(() => {
     const handleFullscreenChange = () => {
@@ -148,6 +272,9 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({ exam, onFinished }
       setIsFullscreen(active);
       if (active) {
         hasEnteredFullscreenRef.current = true;
+        suppressVisualKeyboard();
+        baselineViewportHeightRef.current =
+          window.visualViewport?.height || window.innerHeight;
       } else if (hasEnteredFullscreenRef.current && !isSubmittedRef.current) {
         void reportViolation(
           'fullscreen_exit',
@@ -167,6 +294,15 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({ exam, onFinished }
 
     const handleWindowBlur = () => {
       window.setTimeout(() => {
+        const vvHeight = window.visualViewport?.height || window.innerHeight;
+        const keyboardOpening = isVirtualKeyboardVisible(
+          vvHeight,
+          baselineViewportHeightRef.current
+        );
+        if (keyboardOpening) {
+          suppressVisualKeyboard();
+          return;
+        }
         if (!document.hasFocus() && !document.hidden && !isSubmittedRef.current) {
           void reportViolation(
             'window_blur',
@@ -222,9 +358,10 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({ exam, onFinished }
       document.removeEventListener('paste', handleCopyCutPaste);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [reportViolation]);
+  }, [reportViolation, suppressVisualKeyboard]);
 
   async function handleEnterFullscreen() {
+    suppressVisualKeyboard();
     try {
       if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
         await document.documentElement.requestFullscreen();
@@ -246,7 +383,14 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({ exam, onFinished }
   const lowTimeWarning = secondsLeft <= 300;
 
   return (
-    <div className="exam-lock-surface min-h-screen bg-slate-50 text-slate-900">
+    <div
+      ref={examRootRef}
+      tabIndex={-1}
+      inputMode="none"
+      data-virtual-keyboard-lock="active"
+      {...({ virtualkeyboardpolicy: 'manual' } as Record<string, string>)}
+      className="exam-lock-surface min-h-screen bg-slate-50 text-slate-900 outline-none"
+    >
       {/* Top Exam Guard Bar */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-4 py-3 sm:px-6">
@@ -259,9 +403,9 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({ exam, onFinished }
             </h1>
           </div>
 
-          <div className="flex items-center gap-3 sm:gap-5">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-5">
             <div
-              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold tabular-nums ${
+              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold tabular-nums sm:px-3 ${
                 violationCount > 0
                   ? 'border-red-200 bg-red-50 text-red-700'
                   : 'border-slate-200 bg-slate-50 text-slate-700'
@@ -275,7 +419,7 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({ exam, onFinished }
             </div>
 
             <div
-              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-sm font-semibold tabular-nums ${
+              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-mono text-sm font-semibold tabular-nums sm:px-3 ${
                 lowTimeWarning
                   ? 'border-amber-300 bg-amber-50 text-amber-800'
                   : 'border-slate-200 bg-slate-50 text-slate-900'
@@ -290,7 +434,7 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({ exam, onFinished }
               <button
                 type="button"
                 onClick={handleEnterFullscreen}
-                className="hidden sm:inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 transition-colors"
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 transition-colors sm:px-3"
               >
                 <Maximize2 className="h-3.5 w-3.5" />
                 <span>Layar Penuh</span>
@@ -300,7 +444,7 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({ exam, onFinished }
             <button
               type="button"
               onClick={() => setConfirmSubmitOpen(true)}
-              className="whitespace-nowrap shrink-0 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+              className="whitespace-nowrap shrink-0 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 transition-colors sm:px-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
             >
               Kumpulkan Ujian
             </button>
@@ -310,6 +454,18 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({ exam, onFinished }
 
       {/* Main Workspace */}
       <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 lg:py-8">
+        {keyboardHeldNotice && (
+          <div
+            role="status"
+            className="mb-4 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-900"
+          >
+            <ShieldAlert className="h-4 w-4 shrink-0 text-amber-700" />
+            <span>
+              Mode keyboard visual ditahan selama layar penuh ujian. Ketuk langsung pilihan A, B,
+              C, atau D.
+            </span>
+          </div>
+        )}
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
           {/* Question Stage */}
           <section className="lg:col-span-8 rounded-xl border border-slate-200 bg-white p-6 sm:p-8">
@@ -481,11 +637,11 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({ exam, onFinished }
             <div className="rounded-xl border border-slate-200 bg-white p-5">
               <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
                 <ShieldCheck className="h-4 w-4 text-emerald-700 shrink-0" />
-                <span>Pengunci Layar Anti-Kecurangan Aktif</span>
+                <span>Pengunci Layar &amp; Keyboard Visual Aktif</span>
               </div>
               <p className="mt-2 text-xs leading-relaxed text-slate-600">
-                Klik kanan, salin teks, perpindahan tab/jendela, dan keluar dari layar penuh akan
-                dicatat otomatis pada laporan pengawas.
+                Klik kanan, salin teks, perpindahan tab/jendela, keluar dari layar penuh, serta
+                keyboard visual pada tablet dan HP ditahan otomatis selama ujian berlangsung.
               </p>
             </div>
           </aside>

@@ -76,13 +76,22 @@ export function buildMergedQuestionsForSubject(
   }));
 }
 
+export function sanitizeDurationMinutes(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  const rounded = Math.round(value);
+  if (rounded < 1 || rounded > 300) return fallback;
+  return rounded;
+}
+
 export function buildMergedSubjectsMeta(
   baseSubjects: SubjectMeta[],
   builtinBySubject: Record<SubjectId, Question[]>,
-  state: QuestionBankMutationState
+  state: QuestionBankMutationState,
+  subjectDurations?: Partial<Record<SubjectId, number>>
 ): SubjectMeta[] {
   return baseSubjects.map((meta) => ({
     ...meta,
+    durationMinutes: sanitizeDurationMinutes(subjectDurations?.[meta.id], meta.durationMinutes),
     questionCount: buildMergedQuestionsForSubject(builtinBySubject, state, meta.id).length,
   }));
 }

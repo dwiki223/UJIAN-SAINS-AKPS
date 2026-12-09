@@ -1,6 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ExamSubmission, Question, StudentIdentity, ViolationEvent } from '../types/exam.ts';
+import type {
+  ExamSubmission,
+  Question,
+  StudentIdentity,
+  SubjectId,
+  ViolationEvent,
+} from '../types/exam.ts';
 
 export interface PasscodeRecord {
   salt: string;
@@ -18,6 +24,7 @@ export interface ExamStoreData {
   customQuestions: Question[];
   editedBuiltinQuestions: Record<string, Question>;
   deletedBuiltinIds: string[];
+  subjectDurations: Partial<Record<SubjectId, number>>;
 }
 
 const SEED_ROSTER: StudentIdentity[] = [
@@ -89,6 +96,22 @@ const STORE_PATH = path.join(DATA_DIR, 'exam-store.json');
 
 let memoryStoreFallback: ExamStoreData | null = null;
 
+function sanitizeStoredDurations(raw: unknown): Partial<Record<SubjectId, number>> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<Record<SubjectId, number>> = {};
+  for (const subject of ['matematika', 'ipa', 'ips'] as const) {
+    const val = obj[subject];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      const rounded = Math.round(val);
+      if (rounded >= 1 && rounded <= 300) {
+        out[subject] = rounded;
+      }
+    }
+  }
+  return out;
+}
+
 function createDefaultStore(): ExamStoreData {
   return {
     roster: [...SEED_ROSTER],
@@ -100,6 +123,7 @@ function createDefaultStore(): ExamStoreData {
     customQuestions: [],
     editedBuiltinQuestions: {},
     deletedBuiltinIds: [],
+    subjectDurations: {},
   };
 }
 
@@ -139,6 +163,7 @@ export function loadStore(): ExamStoreData {
       deletedBuiltinIds: Array.isArray(parsed.deletedBuiltinIds)
         ? parsed.deletedBuiltinIds.filter((id): id is string => typeof id === 'string')
         : [],
+      subjectDurations: sanitizeStoredDurations(parsed.subjectDurations),
     };
   } catch {
     const fallback = createDefaultStore();
