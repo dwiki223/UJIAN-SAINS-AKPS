@@ -42,6 +42,7 @@ test('firestore.rules enforces catch-all deny, email_verified, Master Gate, and 
   assert.match(rulesSource, /isValidUserWorkspaceProfile\(incoming\(\)\)/);
   assert.match(rulesSource, /isValidRosterStudent\(incoming\(\)\)/);
   assert.match(rulesSource, /isValidExamResultRecord\(incoming\(\)\)/);
+  assert.match(rulesSource, /isValidCustomQuestion\(incoming\(\)\)/);
   assert.match(rulesSource, /allow update: if false;/);
   assert.match(rulesSource, /existsAfter\(/);
   for (const collectionPath of Object.keys(blueprint.firestore)) {

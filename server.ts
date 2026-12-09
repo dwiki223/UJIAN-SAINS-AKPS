@@ -3,13 +3,18 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { GoogleGenAI, Type } from '@google/genai';
+import mammoth from 'mammoth';
+import { extractText } from 'unpdf';
 import { createServer as createViteServer } from 'vite';
-import { QUESTIONS, SUBJECTS, getPublicQuestions } from './src/data/questions.ts';
+import { QUESTIONS, SUBJECTS, buildPublicQuestionsFromList } from './src/data/questions.ts';
 import type {
   ExamSubmission,
   OptionKey,
+  Question,
   StudentIdentity,
   SubjectId,
+  SubjectMeta,
   ViolationEvent,
   ViolationType,
 } from './src/types/exam.ts';
@@ -25,7 +30,11 @@ import {
   generateRosterTemplateBuffer,
   parseRosterFile,
 } from './src/utils/excelService.ts';
-import { loadStore, saveStore } from './src/utils/store.ts';
+import {
+  parseMultipleChoiceQuestionsFromText,
+  type ExtractedQuestionDraft,
+} from './src/utils/questionParser.ts';
+import { loadStore, saveStore, type ExamStoreData } from './src/utils/store.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
@@ -168,8 +177,8 @@ function getFirebaseProjectId(): string | null {
 
 let cachedCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
 
-async function fetchFirebasePublicCerts(): Promise<Record<string, string>> {
-  if (cachedCerts && Date.now() < cachedCerts.expiresAt) {
+async function fetchFirebasePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  if (!forceRefresh && cachedCerts && Date.now() < cachedCerts.expiresAt) {
     return cachedCerts.certs;
   }
   const res = await fetch(
@@ -191,12 +200,19 @@ async function fetchFirebasePublicCerts(): Promise<Record<string, string>> {
 
 async function verifyFirebaseIdToken(
   idToken: string
-): Promise<{ uid: string; email: string; name: string } | null> {
+): Promise<
+  | { ok: true; uid: string; email: string; name: string }
+  | { ok: false; reason: string }
+> {
   const projectId = getFirebaseProjectId();
-  if (!projectId) return null;
+  if (!projectId) {
+    return { ok: false, reason: 'Konfigurasi proyek Firebase di server belum ditemukan.' };
+  }
 
   const parts = idToken.split('.');
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3) {
+    return { ok: false, reason: 'Format token Firebase tidak valid.' };
+  }
   const [headerB64, payloadB64, sigB64] = parts;
 
   try {
@@ -215,49 +231,220 @@ async function verifyFirebaseIdToken(
       name?: string;
     };
 
-    if (header.alg !== 'RS256' || !header.kid) return null;
-    const certs = await fetchFirebasePublicCerts();
-    const cert = certs[header.kid];
-    if (!cert) return null;
+    if (header.alg !== 'RS256' || !header.kid) {
+      return { ok: false, reason: 'Algoritma atau key ID token Firebase tidak dikenali.' };
+    }
+    let certs = await fetchFirebasePublicCerts();
+    let cert = certs[header.kid];
+    if (!cert) {
+      certs = await fetchFirebasePublicCerts(true);
+      cert = certs[header.kid];
+    }
+    if (!cert) {
+      return { ok: false, reason: 'Sertifikat penandatangan Firebase tidak cocok.' };
+    }
 
     const verifier = crypto.createVerify('RSA-SHA256');
     verifier.update(`${headerB64}.${payloadB64}`);
     verifier.end();
     const signatureValid = verifier.verify(cert, Buffer.from(sigB64, 'base64url'));
-    if (!signatureValid) return null;
+    if (!signatureValid) {
+      return { ok: false, reason: 'Tanda tangan token Google Firebase tidak valid.' };
+    }
 
     const nowSec = Math.floor(Date.now() / 1000);
-    if (
-      payload.aud !== projectId ||
-      payload.iss !== `https://securetoken.google.com/${projectId}` ||
-      typeof payload.exp !== 'number' ||
-      payload.exp <= nowSec ||
-      typeof payload.iat !== 'number' ||
-      payload.iat > nowSec + 120 ||
-      typeof payload.sub !== 'string' ||
-      !payload.sub ||
-      payload.email_verified !== true
-    ) {
-      return null;
+    if (payload.aud !== projectId || payload.iss !== `https://securetoken.google.com/${projectId}`) {
+      return {
+        ok: false,
+        reason: `ID proyek token (${payload.aud || 'kosong'}) tidak sesuai dengan konfigurasi (${projectId}).`,
+      };
+    }
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+      return { ok: false, reason: 'Sesi token Google telah kedaluwarsa. Silakan login ulang.' };
+    }
+    if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
+      return { ok: false, reason: 'Waktu penerbitan token tidak selaras dengan waktu server.' };
+    }
+    if (typeof payload.sub !== 'string' || !payload.sub) {
+      return { ok: false, reason: 'UID pengguna pada token Google tidak ditemukan.' };
+    }
+    if (payload.email_verified !== true) {
+      return { ok: false, reason: 'Email Google belum terverifikasi.' };
     }
 
     return {
+      ok: true,
       uid: payload.sub,
       email: typeof payload.email === 'string' ? payload.email : '',
       name: typeof payload.name === 'string' ? payload.name : '',
     };
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err instanceof Error ? err.message : 'Gagal memverifikasi token Google Firebase.',
+    };
   }
+}
+
+function getMergedQuestionsForSubject(store: ExamStoreData, subject: SubjectId): Question[] {
+  const builtin = QUESTIONS[subject].map((q) => ({
+    ...q,
+    sourceType: 'builtin' as const,
+  }));
+  const custom = store.customQuestions
+    .filter((q) => q.subject === subject)
+    .map((q, index) => ({
+      ...q,
+      number: builtin.length + index + 1,
+      sourceType: q.sourceType || ('manual' as const),
+    }));
+  return [...builtin, ...custom];
+}
+
+function getMergedSubjects(store: ExamStoreData): SubjectMeta[] {
+  return SUBJECTS.map((meta) => {
+    const merged = getMergedQuestionsForSubject(store, meta.id);
+    return {
+      ...meta,
+      questionCount: merged.length,
+    };
+  });
+}
+
+function getMergedQuestionsRecord(store: ExamStoreData): Record<SubjectId, Question[]> {
+  return {
+    matematika: getMergedQuestionsForSubject(store, 'matematika'),
+    ipa: getMergedQuestionsForSubject(store, 'ipa'),
+    ips: getMergedQuestionsForSubject(store, 'ips'),
+  };
+}
+
+function sanitizeOptionKey(val: unknown): OptionKey | null {
+  if (typeof val !== 'string') return null;
+  const upper = val.trim().toUpperCase();
+  if (upper === 'A' || upper === 'B' || upper === 'C' || upper === 'D') {
+    return upper;
+  }
+  return null;
+}
+
+async function extractQuestionsWithGemini(params: {
+  subject: SubjectId;
+  sourceType: 'pdf' | 'word';
+  defaultTopic: string;
+  rawText?: string;
+  pdfBase64?: string;
+}): Promise<ExtractedQuestionDraft[]> {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    return [];
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
+  const instruction =
+    'Ekstrak seluruh soal pilihan ganda (4 opsi A, B, C, D) dari dokumen ujian berikut ke dalam array JSON terstruktur. Pertahankan teks pertanyaan dan pilihan jawaban apa adanya dalam bahasa dokumen (umumnya Bahasa Indonesia). Jika kunci jawaban tertulis di dokumen (baik per soal atau pada halaman kunci jawaban), isi correctAnswer ("A"|"B"|"C"|"D") dan hasExplicitKey=true; jika tidak tertulis di dokumen, tentukan jawaban paling tepat secara akademis namun set hasExplicitKey=false. Isi explanation singkat jika ada atau ringkas bila diperlukan.';
+
+  const parts =
+    params.pdfBase64
+      ? [
+          {
+            inlineData: {
+              mimeType: 'application/pdf',
+              data: params.pdfBase64,
+            },
+          },
+          { text: `${instruction}\nMata pelajaran target: ${params.subject}.` },
+        ]
+      : [
+          {
+            text: `${instruction}\nMata pelajaran target: ${params.subject}.\n\nTeks dokumen:\n${(params.rawText || '').slice(0, 60000)}`,
+          },
+        ];
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: { parts },
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            topic: { type: Type.STRING },
+            stem: { type: Type.STRING },
+            optionA: { type: Type.STRING },
+            optionB: { type: Type.STRING },
+            optionC: { type: Type.STRING },
+            optionD: { type: Type.STRING },
+            correctAnswer: { type: Type.STRING },
+            hasExplicitKey: { type: Type.BOOLEAN },
+            explanation: { type: Type.STRING },
+          },
+        },
+      },
+    },
+  });
+
+  const rawJson = (response.text ?? '[]').trim();
+  const parsed = JSON.parse(rawJson) as Array<Record<string, unknown>>;
+  if (!Array.isArray(parsed)) return [];
+
+  const drafts: ExtractedQuestionDraft[] = [];
+  for (let i = 0; i < parsed.length; i += 1) {
+    const item = parsed[i];
+    if (!item || typeof item !== 'object') continue;
+    const stem = typeof item.stem === 'string' ? item.stem.trim() : '';
+    const optionA = typeof item.optionA === 'string' ? item.optionA.trim() : '';
+    const optionB = typeof item.optionB === 'string' ? item.optionB.trim() : '';
+    const optionC = typeof item.optionC === 'string' ? item.optionC.trim() : '';
+    const optionD = typeof item.optionD === 'string' ? item.optionD.trim() : '';
+    if (!stem || !optionA || !optionB || !optionC || !optionD) continue;
+
+    const correctAnswer = sanitizeOptionKey(item.correctAnswer) || 'A';
+    const topic =
+      typeof item.topic === 'string' && item.topic.trim()
+        ? item.topic.trim().slice(0, 80)
+        : params.defaultTopic.trim() || 'Tambahan';
+    const explanation =
+      typeof item.explanation === 'string' ? item.explanation.trim().slice(0, 2000) : '';
+
+    drafts.push({
+      tempId: `ai-${i + 1}-${crypto.randomBytes(3).toString('hex')}`,
+      numberHint: i + 1,
+      subject: params.subject,
+      topic,
+      stem: stem.slice(0, 4000),
+      optionA: optionA.slice(0, 1000),
+      optionB: optionB.slice(0, 1000),
+      optionC: optionC.slice(0, 1000),
+      optionD: optionD.slice(0, 1000),
+      correctAnswer,
+      hasExplicitKey: Boolean(item.hasExplicitKey),
+      explanation,
+      sourceType: params.sourceType,
+    });
+  }
+
+  return drafts;
 }
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
   // Public subjects metadata (never leaks answer keys)
   app.get('/api/subjects', (_req, res) => {
-    res.json({ subjects: SUBJECTS });
+    const store = loadStore();
+    res.json({ subjects: getMergedSubjects(store) });
   });
 
   // Non-privileged sample hint only when default seed roster is active
@@ -317,7 +504,7 @@ async function startServer() {
       }
     }
 
-    const subjectMeta = SUBJECTS.find((s) => s.id === subject)!;
+    const subjectMeta = getMergedSubjects(store).find((s) => s.id === subject)!;
     const sessionId = crypto.randomUUID();
     const startedAt = Date.now();
     const sessionToken = signToken({
@@ -335,6 +522,8 @@ async function startServer() {
     store.activeViolations[sessionId] = [];
     saveStore(store);
 
+    const effectiveQuestions = getMergedQuestionsForSubject(store, subject);
+
     res.json({
       sessionToken,
       sessionId,
@@ -345,7 +534,7 @@ async function startServer() {
         token: student.token,
       },
       subjectMeta,
-      questions: getPublicQuestions(subject),
+      questions: buildPublicQuestionsFromList(effectiveQuestions),
     });
   });
 
@@ -403,15 +592,15 @@ async function startServer() {
       }
     }
 
-    const subjectQuestions = QUESTIONS[session.subject];
-    const subjectMeta = SUBJECTS.find((s) => s.id === session.subject)!;
+    const store = loadStore();
+    const subjectQuestions = getMergedQuestionsForSubject(store, session.subject);
+    const subjectMeta = getMergedSubjects(store).find((s) => s.id === session.subject)!;
     const grading = gradeExamSubmission(
       subjectQuestions,
       cleanAnswers,
       subjectMeta.passingScore
     );
 
-    const store = loadStore();
     const violations = store.activeViolations[session.sessionId] || [];
     const durationSeconds = Math.max(
       1,
@@ -531,9 +720,9 @@ async function startServer() {
     }
 
     const verified = await verifyFirebaseIdToken(raw);
-    if (!verified) {
+    if (!verified.ok) {
       res.status(401).json({
-        error: 'Token Google Firebase tidak valid atau email belum terverifikasi.',
+        error: verified.reason,
       });
       return;
     }
@@ -819,7 +1008,357 @@ async function startServer() {
 
   // Teacher view of full question bank with answer keys
   app.get('/api/teacher/questions', requireTeacherAuth, (_req, res) => {
-    res.json({ subjects: SUBJECTS, questions: QUESTIONS });
+    const store = loadStore();
+    res.json({
+      subjects: getMergedSubjects(store),
+      questions: getMergedQuestionsRecord(store),
+    });
+  });
+
+  // Add single manual question
+  app.post('/api/teacher/questions/add', requireTeacherAuth, (req, res) => {
+    const body = req.body as {
+      subject?: unknown;
+      topic?: unknown;
+      stem?: unknown;
+      optionA?: unknown;
+      optionB?: unknown;
+      optionC?: unknown;
+      optionD?: unknown;
+      correctAnswer?: unknown;
+      explanation?: unknown;
+    };
+
+    if (!isValidSubject(body.subject)) {
+      res.status(400).json({ error: 'Mata pelajaran tidak valid.' });
+      return;
+    }
+
+    const stem = typeof body.stem === 'string' ? body.stem.trim().slice(0, 4000) : '';
+    const optionA = typeof body.optionA === 'string' ? body.optionA.trim().slice(0, 1000) : '';
+    const optionB = typeof body.optionB === 'string' ? body.optionB.trim().slice(0, 1000) : '';
+    const optionC = typeof body.optionC === 'string' ? body.optionC.trim().slice(0, 1000) : '';
+    const optionD = typeof body.optionD === 'string' ? body.optionD.trim().slice(0, 1000) : '';
+    const correctAnswer = sanitizeOptionKey(body.correctAnswer);
+    const topic =
+      typeof body.topic === 'string' && body.topic.trim()
+        ? body.topic.trim().slice(0, 80)
+        : 'Tambahan';
+    const explanation =
+      typeof body.explanation === 'string' ? body.explanation.trim().slice(0, 2000) : '';
+
+    if (!stem || !optionA || !optionB || !optionC || !optionD) {
+      res.status(400).json({ error: 'Pertanyaan dan seluruh pilihan A, B, C, D wajib diisi.' });
+      return;
+    }
+    if (!correctAnswer) {
+      res.status(400).json({ error: 'Kunci jawaban harus A, B, C, atau D.' });
+      return;
+    }
+
+    const store = loadStore();
+    const id = `custom_${body.subject}_${crypto.randomBytes(6).toString('hex')}`;
+    const created: Question = {
+      id,
+      number: 0,
+      subject: body.subject,
+      topic,
+      stem,
+      options: [
+        { key: 'A', text: optionA },
+        { key: 'B', text: optionB },
+        { key: 'C', text: optionC },
+        { key: 'D', text: optionD },
+      ],
+      correctAnswer,
+      explanation,
+      sourceType: 'manual',
+    };
+
+    store.customQuestions.push(created);
+    saveStore(store);
+
+    const mergedList = getMergedQuestionsForSubject(store, body.subject);
+    const savedQuestion = mergedList.find((q) => q.id === id) || created;
+
+    res.json({
+      question: savedQuestion,
+      subjects: getMergedSubjects(store),
+      questions: getMergedQuestionsRecord(store),
+    });
+  });
+
+  // Parse uploaded PDF / Word (.docx/.doc/.txt) file into reviewable question drafts
+  app.post('/api/teacher/questions/parse-file', requireTeacherAuth, async (req, res) => {
+    try {
+      const body = req.body as {
+        filename?: unknown;
+        fileBase64?: unknown;
+        subject?: unknown;
+        defaultTopic?: unknown;
+      };
+
+      const filename = typeof body.filename === 'string' ? body.filename.trim() : '';
+      const fileBase64 = typeof body.fileBase64 === 'string' ? body.fileBase64 : '';
+      const subject = body.subject;
+      const defaultTopic =
+        typeof body.defaultTopic === 'string' && body.defaultTopic.trim()
+          ? body.defaultTopic.trim().slice(0, 80)
+          : 'Impor Dokumen';
+
+      if (!isValidSubject(subject)) {
+        res.status(400).json({ error: 'Pilih mata pelajaran tujuan terlebih dahulu.' });
+        return;
+      }
+      if (!filename || !fileBase64) {
+        res.status(400).json({ error: 'Berkas PDF atau Word wajib dipilih.' });
+        return;
+      }
+
+      const lower = filename.toLowerCase();
+      const isPdf = lower.endsWith('.pdf');
+      const isDocx = lower.endsWith('.docx');
+      const isDoc = lower.endsWith('.doc');
+      const isTxt = lower.endsWith('.txt');
+
+      if (!isPdf && !isDocx && !isDoc && !isTxt) {
+        res.status(400).json({
+          error: 'Format berkas tidak didukung. Gunakan file .pdf, .docx, .doc, atau .txt.',
+        });
+        return;
+      }
+
+      const buffer = Buffer.from(fileBase64, 'base64');
+      if (buffer.byteLength === 0 || buffer.byteLength > 10 * 1024 * 1024) {
+        res.status(400).json({ error: 'Ukuran berkas tidak valid (maksimal 10 MB).' });
+        return;
+      }
+
+      const sourceType: 'pdf' | 'word' = isPdf ? 'pdf' : 'word';
+      let rawText = '';
+
+      if (isDocx) {
+        const result = await mammoth.extractRawText({ buffer });
+        rawText = result.value || '';
+      } else if (isTxt) {
+        rawText = buffer.toString('utf8');
+      } else if (isDoc) {
+        // Legacy binary .doc fallback: extract printable UTF-8/ASCII text chunks
+        rawText = buffer
+          .toString('latin1')
+          .replace(/[^\x20-\x7E\n\r\t\u00C0-\u024F]/g, ' ')
+          .replace(/[ \t]{2,}/g, ' ');
+      } else if (isPdf) {
+        try {
+          const pdfText = await extractText(new Uint8Array(buffer), { mergePages: false });
+          if (Array.isArray(pdfText.text)) {
+            rawText = pdfText.text.join('\n');
+          } else if (typeof pdfText.text === 'string') {
+            rawText = pdfText.text;
+          }
+        } catch {
+          rawText = '';
+        }
+      }
+
+      let drafts = rawText
+        ? parseMultipleChoiceQuestionsFromText(rawText, subject, sourceType, defaultTopic)
+        : [];
+      let parserMethod: 'rule' | 'gemini' = 'rule';
+      const warnings: string[] = [];
+
+      const needsAiFallback = drafts.length === 0;
+
+      if (needsAiFallback && process.env.GEMINI_API_KEY) {
+        try {
+          const aiDrafts = await extractQuestionsWithGemini({
+            subject,
+            sourceType,
+            defaultTopic,
+            rawText: isPdf ? undefined : rawText,
+            pdfBase64: isPdf ? fileBase64 : undefined,
+          });
+          if (aiDrafts.length > 0) {
+            drafts = aiDrafts;
+            parserMethod = 'gemini';
+          }
+        } catch (aiErr) {
+          if (drafts.length === 0) {
+            const msg = aiErr instanceof Error ? aiErr.message : String(aiErr);
+            warnings.push(`Ekstraksi cerdas belum dapat memproses berkas: ${msg}`);
+          }
+        }
+      }
+
+      if (drafts.length === 0) {
+        res.status(400).json({
+          error:
+            isDoc
+              ? 'Berkas .doc biner tidak terbaca penuh. Silakan simpan ulang sebagai .docx atau .pdf lalu unggah kembali.'
+              : 'Tidak ditemukan soal pilihan ganda (nomor soal + opsi A, B, C, D) di berkas ini. Pastikan format soal jelas atau simpan sebagai .pdf / .docx.',
+          warnings,
+        });
+        return;
+      }
+
+      if (drafts.some((d) => !d.hasExplicitKey)) {
+        warnings.push(
+          'Sebagian soal tidak mencantumkan kunci jawaban eksplisit. Mohon periksa kembali Kunci Benar sebelum menyimpan.'
+        );
+      }
+
+      res.json({
+        questions: drafts,
+        parserMethod,
+        warnings,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? `Gagal membaca berkas soal: ${err.message}`
+            : 'Gagal memproses berkas PDF/Word.',
+      });
+    }
+  });
+
+  // Bulk-add confirmed questions (e.g. after reviewing PDF/Word extraction)
+  app.post('/api/teacher/questions/bulk-add', requireTeacherAuth, (req, res) => {
+    const body = req.body as { questions?: unknown };
+    if (!Array.isArray(body.questions) || body.questions.length === 0) {
+      res.status(400).json({ error: 'Daftar soal yang akan disimpan kosong.' });
+      return;
+    }
+
+    const store = loadStore();
+    const added: Question[] = [];
+
+    for (const item of body.questions.slice(0, 200)) {
+      if (!item || typeof item !== 'object') continue;
+      const raw = item as Record<string, unknown>;
+      if (!isValidSubject(raw.subject)) continue;
+
+      const stem = typeof raw.stem === 'string' ? raw.stem.trim().slice(0, 4000) : '';
+      const optionA = typeof raw.optionA === 'string' ? raw.optionA.trim().slice(0, 1000) : '';
+      const optionB = typeof raw.optionB === 'string' ? raw.optionB.trim().slice(0, 1000) : '';
+      const optionC = typeof raw.optionC === 'string' ? raw.optionC.trim().slice(0, 1000) : '';
+      const optionD = typeof raw.optionD === 'string' ? raw.optionD.trim().slice(0, 1000) : '';
+      const correctAnswer = sanitizeOptionKey(raw.correctAnswer);
+      const topic =
+        typeof raw.topic === 'string' && raw.topic.trim()
+          ? raw.topic.trim().slice(0, 80)
+          : 'Impor Dokumen';
+      const explanation =
+        typeof raw.explanation === 'string' ? raw.explanation.trim().slice(0, 2000) : '';
+      const sourceType =
+        raw.sourceType === 'pdf' || raw.sourceType === 'word' || raw.sourceType === 'manual'
+          ? raw.sourceType
+          : 'manual';
+
+      if (!stem || !optionA || !optionB || !optionC || !optionD || !correctAnswer) continue;
+
+      const id = `custom_${raw.subject}_${crypto.randomBytes(6).toString('hex')}`;
+      const q: Question = {
+        id,
+        number: 0,
+        subject: raw.subject,
+        topic,
+        stem,
+        options: [
+          { key: 'A', text: optionA },
+          { key: 'B', text: optionB },
+          { key: 'C', text: optionC },
+          { key: 'D', text: optionD },
+        ],
+        correctAnswer,
+        explanation,
+        sourceType,
+      };
+      store.customQuestions.push(q);
+      added.push(q);
+    }
+
+    if (added.length === 0) {
+      res.status(400).json({ error: 'Tidak ada butir soal valid yang dapat disimpan.' });
+      return;
+    }
+
+    saveStore(store);
+    res.json({
+      addedCount: added.length,
+      addedQuestions: added,
+      subjects: getMergedSubjects(store),
+      questions: getMergedQuestionsRecord(store),
+    });
+  });
+
+  // Restore/merge custom questions synced from Firebase Firestore
+  app.post('/api/teacher/questions/sync', requireTeacherAuth, (req, res) => {
+    const body = req.body as { questions?: unknown };
+    if (!Array.isArray(body.questions)) {
+      res.status(400).json({ error: 'Format sinkronisasi soal tidak valid.' });
+      return;
+    }
+
+    const store = loadStore();
+    const existingIds = new Set(store.customQuestions.map((q) => q.id));
+    let importedCount = 0;
+
+    for (const item of body.questions.slice(0, 500)) {
+      if (!item || typeof item !== 'object') continue;
+      const raw = item as Partial<Question>;
+      if (!raw.id || existingIds.has(raw.id)) continue;
+      if (!isValidSubject(raw.subject) || !raw.stem || !Array.isArray(raw.options)) continue;
+      const correctAnswer = sanitizeOptionKey(raw.correctAnswer);
+      if (!correctAnswer || raw.options.length < 4) continue;
+
+      store.customQuestions.push({
+        id: String(raw.id).slice(0, 128),
+        number: 0,
+        subject: raw.subject,
+        topic: typeof raw.topic === 'string' && raw.topic.trim() ? raw.topic.trim().slice(0, 80) : 'Tambahan',
+        stem: String(raw.stem).trim().slice(0, 4000),
+        options: raw.options.slice(0, 4).map((o, idx) => ({
+          key: (['A', 'B', 'C', 'D'] as OptionKey[])[idx],
+          text: String(o.text || '').trim().slice(0, 1000),
+        })),
+        correctAnswer,
+        explanation: typeof raw.explanation === 'string' ? raw.explanation.slice(0, 2000) : '',
+        sourceType:
+          raw.sourceType === 'pdf' || raw.sourceType === 'word' || raw.sourceType === 'manual'
+            ? raw.sourceType
+            : 'manual',
+      });
+      existingIds.add(raw.id);
+      importedCount += 1;
+    }
+
+    if (importedCount > 0) {
+      saveStore(store);
+    }
+
+    res.json({
+      importedCount,
+      subjects: getMergedSubjects(store),
+      questions: getMergedQuestionsRecord(store),
+    });
+  });
+
+  // Delete a custom-added question
+  app.delete('/api/teacher/questions/:id', requireTeacherAuth, (req, res) => {
+    const targetId = String(req.params.id || '').trim();
+    const store = loadStore();
+    const before = store.customQuestions.length;
+    store.customQuestions = store.customQuestions.filter((q) => q.id !== targetId);
+    if (store.customQuestions.length === before) {
+      res.status(404).json({ error: 'Soal tambahan tidak ditemukan atau merupakan soal bawaan.' });
+      return;
+    }
+    saveStore(store);
+    res.json({
+      subjects: getMergedSubjects(store),
+      questions: getMergedQuestionsRecord(store),
+    });
   });
 
   // Vite dev middleware or static dist serving

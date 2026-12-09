@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ExamSubmission, StudentIdentity, ViolationEvent } from '../types/exam.ts';
+import type { ExamSubmission, Question, StudentIdentity, ViolationEvent } from '../types/exam.ts';
 
 export interface PasscodeRecord {
   salt: string;
@@ -15,6 +15,7 @@ export interface ExamStoreData {
   passcodeRecord: PasscodeRecord | null;
   submissions: ExamSubmission[];
   activeViolations: Record<string, ViolationEvent[]>;
+  customQuestions: Question[];
 }
 
 const SEED_ROSTER: StudentIdentity[] = [
@@ -87,6 +88,7 @@ function createDefaultStore(): ExamStoreData {
     passcodeRecord: null,
     submissions: [],
     activeViolations: {},
+    customQuestions: [],
   };
 }
 
@@ -109,6 +111,7 @@ export function loadStore(): ExamStoreData {
         parsed.activeViolations && typeof parsed.activeViolations === 'object'
           ? parsed.activeViolations
           : {},
+      customQuestions: Array.isArray(parsed.customQuestions) ? parsed.customQuestions : [],
     };
   } catch {
     const fallback = createDefaultStore();

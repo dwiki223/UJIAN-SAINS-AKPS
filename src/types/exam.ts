@@ -16,6 +16,7 @@ export interface Question {
   options: QuestionOption[];
   correctAnswer: OptionKey;
   explanation?: string;
+  sourceType?: 'builtin' | 'manual' | 'pdf' | 'word';
 }
 
 export interface PublicQuestion {

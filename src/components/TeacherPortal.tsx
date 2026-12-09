@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlertCircle,
-  BookOpen,
   CheckCircle2,
   Cloud,
   Download,
@@ -22,6 +21,12 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import {
+  formatFirestoreErrorMessage,
+  subscribeFirebaseConnection,
+  testConnection,
+  type FirebaseConnectionState,
+} from '../firebase.ts';
 import type {
   ExamSubmission,
   Question,
@@ -34,6 +39,7 @@ import {
   deleteRosterStudentFromFirestore,
   ensureTeacherWorkspaceProfile,
   loadTeacherFirestoreState,
+  syncCustomQuestionsToFirestore,
   syncRosterToFirestore,
   syncSubmissionsToFirestore,
   updateRetakeSettingInFirestore,
@@ -48,6 +54,7 @@ import {
   GoogleDrivePickerModal,
   WorkspaceConfirmModal,
 } from './GoogleWorkspaceModal.tsx';
+import { QuestionBankTab } from './QuestionBankTab.tsx';
 
 interface TeacherPortalProps {
   teacherToken: string | null;
@@ -55,12 +62,19 @@ interface TeacherPortalProps {
   authReady: boolean;
   firebaseUser: User | null;
   workspaceAccessToken: string | null;
+  autoLoginBusy: boolean;
+  googleAuthError: string | null;
   onConnectGoogle: () => Promise<{
     user: User;
-    accessToken: string;
+    accessToken: string | null;
     serverToken?: string;
   }>;
+  onContinueCurrentGoogle: () => Promise<{
+    user: User;
+    serverToken: string;
+  }>;
   onDisconnectGoogle: () => void;
+  onQuestionsChanged: () => void;
 }
 
 interface DashboardStats {
@@ -91,8 +105,12 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   authReady,
   firebaseUser,
   workspaceAccessToken,
+  autoLoginBusy,
+  googleAuthError,
   onConnectGoogle,
+  onContinueCurrentGoogle,
   onDisconnectGoogle,
+  onQuestionsChanged,
 }) => {
   const [authStatus, setAuthStatus] = useState<{
     loading: boolean;
@@ -121,6 +139,11 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   // Firebase & Google Workspace sync state
   const [syncingFirebase, setSyncingFirebase] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [firebaseSyncError, setFirebaseSyncError] = useState<string | null>(null);
+  const [firebaseConnState, setFirebaseConnState] = useState<FirebaseConnectionState>({
+    status: 'checking',
+    detail: 'Memeriksa koneksi Firestore...',
+  });
   const [driveModalOpen, setDriveModalOpen] = useState(false);
   const [pendingExport, setPendingExport] = useState<PendingWorkspaceExport | null>(null);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
@@ -150,7 +173,10 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     subjects: SubjectMeta[];
     questions: Record<SubjectId, Question[]>;
   } | null>(null);
-  const [bankSubject, setBankSubject] = useState<SubjectId>('matematika');
+
+  useEffect(() => {
+    return subscribeFirebaseConnection(setFirebaseConnState);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -184,10 +210,15 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         allowRetake: boolean;
         isCustomRoster: boolean;
       },
+      serverQuestions: Record<SubjectId, Question[]> | null,
       activeServerToken: string
     ) => {
-      if (!user.emailVerified) return;
+      if (!user.emailVerified) {
+        setFirebaseSyncError('Email akun Google Anda belum terverifikasi untuk akses Firestore.');
+        return;
+      }
       setSyncingFirebase(true);
+      setFirebaseSyncError(null);
       try {
         const fsState = await loadTeacherFirestoreState(user.uid);
 
@@ -217,12 +248,49 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
             serverData.roster,
             serverData.isCustomRoster ? 'excel' : 'manual',
             'Data Awal UjianPintar',
-            false
+            false,
+            serverData.allowRetake
           );
         }
 
         if (typeof fsState.allowRetake === 'boolean' && !serverData.isCustomRoster) {
           effectiveAllowRetake = fsState.allowRetake;
+        }
+
+        // Sync custom questions bi-directionally between Firestore and server store
+        if (fsState.customQuestions.length > 0) {
+          const qSyncRes = await fetch('/api/teacher/questions/sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${activeServerToken}`,
+            },
+            body: JSON.stringify({ questions: fsState.customQuestions }),
+          });
+          if (qSyncRes.ok) {
+            const qSyncData = (await qSyncRes.json()) as {
+              importedCount: number;
+              subjects: SubjectMeta[];
+              questions: Record<SubjectId, Question[]>;
+            };
+            setBankData({ subjects: qSyncData.subjects, questions: qSyncData.questions });
+            if (qSyncData.importedCount > 0) {
+              onQuestionsChanged();
+            }
+          }
+        }
+
+        if (serverQuestions) {
+          const serverCustomQuestions = Object.values(serverQuestions)
+            .flat()
+            .filter((q) => q.sourceType && q.sourceType !== 'builtin');
+          if (serverCustomQuestions.length > 0) {
+            await syncCustomQuestionsToFirestore(
+              user,
+              serverCustomQuestions,
+              effectiveAllowRetake
+            );
+          }
         }
 
         // Merge archived Firestore submissions with live server submissions
@@ -261,11 +329,15 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           totalViolations,
         });
         setLastSyncedAt(new Date().toISOString());
+      } catch (err) {
+        const msg = formatFirestoreErrorMessage(err);
+        setFirebaseSyncError(msg);
+        setStatusMessage({ type: 'error', text: msg });
       } finally {
         setSyncingFirebase(false);
       }
     },
-    []
+    [onQuestionsChanged]
   );
 
   const fetchDashboard = useCallback(async () => {
@@ -280,6 +352,16 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           headers: { Authorization: `Bearer ${teacherToken}` },
         }),
       ]);
+
+      let loadedQuestions: Record<SubjectId, Question[]> | null = null;
+      if (qRes.ok) {
+        const qData = (await qRes.json()) as {
+          subjects: SubjectMeta[];
+          questions: Record<SubjectId, Question[]>;
+        };
+        setBankData(qData);
+        loadedQuestions = qData.questions;
+      }
 
       if (dashRes.ok) {
         const dash = (await dashRes.json()) as {
@@ -296,15 +378,8 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         setStats(dash.stats);
 
         if (authReady && firebaseUser) {
-          void syncWithFirebaseAccount(firebaseUser, dash, teacherToken);
+          void syncWithFirebaseAccount(firebaseUser, dash, loadedQuestions, teacherToken);
         }
-      }
-      if (qRes.ok) {
-        const qData = (await qRes.json()) as {
-          subjects: SubjectMeta[];
-          questions: Record<SubjectId, Question[]>;
-        };
-        setBankData(qData);
       }
     } finally {
       setLoadingDashboard(false);
@@ -333,6 +408,27 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Gagal masuk dengan Google. Pastikan pop-up diizinkan.';
+      setAuthError(msg);
+      setStatusMessage({ type: 'error', text: msg });
+    } finally {
+      setGoogleSigningIn(false);
+    }
+  }
+
+  async function handleContinueCurrentGoogleClick() {
+    setAuthError(null);
+    setStatusMessage(null);
+    setGoogleSigningIn(true);
+    try {
+      const res = await onContinueCurrentGoogle();
+      onAuthenticated(res.serverToken);
+      setStatusMessage({
+        type: 'success',
+        text: `Sesi Portal Pengawas dibuka (${res.user.email || 'Pengawas'}).`,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Gagal masuk dengan sesi Google yang tersimpan.';
       setAuthError(msg);
       setStatusMessage({ type: 'error', text: msg });
     } finally {
@@ -458,14 +554,20 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     setStats((prev) => ({ ...prev, totalStudents: data.roster!.length }));
 
     if (firebaseUser && firebaseUser.emailVerified) {
-      await syncRosterToFirestore(
-        firebaseUser,
-        data.roster,
-        sourceType,
-        filename,
-        uploadMode === 'replace'
-      );
-      setLastSyncedAt(new Date().toISOString());
+      try {
+        await syncRosterToFirestore(
+          firebaseUser,
+          data.roster,
+          sourceType,
+          filename,
+          uploadMode === 'replace',
+          allowRetake
+        );
+        setLastSyncedAt(new Date().toISOString());
+        setFirebaseSyncError(null);
+      } catch (err) {
+        setFirebaseSyncError(formatFirestoreErrorMessage(err));
+      }
     }
 
     setStatusMessage({
@@ -534,14 +636,20 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     setStats((prev) => ({ ...prev, totalStudents: data.roster!.length }));
 
     if (firebaseUser && firebaseUser.emailVerified) {
-      await syncRosterToFirestore(
-        firebaseUser,
-        data.roster,
-        sourceType,
-        sourceLabel,
-        uploadMode === 'replace'
-      );
-      setLastSyncedAt(new Date().toISOString());
+      try {
+        await syncRosterToFirestore(
+          firebaseUser,
+          data.roster,
+          sourceType,
+          sourceLabel,
+          uploadMode === 'replace',
+          allowRetake
+        );
+        setLastSyncedAt(new Date().toISOString());
+        setFirebaseSyncError(null);
+      } catch (err) {
+        setFirebaseSyncError(formatFirestoreErrorMessage(err));
+      }
     }
 
     const warnNote = warnings.length > 0 ? ` (${warnings.length} baris dilewati)` : '';
@@ -589,14 +697,20 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       setNewToken('');
 
       if (firebaseUser && firebaseUser.emailVerified && data.student) {
-        await syncRosterToFirestore(
-          firebaseUser,
-          [data.student],
-          'manual',
-          'Input Manual Pengawas',
-          false
-        );
-        setLastSyncedAt(new Date().toISOString());
+        try {
+          await syncRosterToFirestore(
+            firebaseUser,
+            [data.student],
+            'manual',
+            'Input Manual Pengawas',
+            false,
+            allowRetake
+          );
+          setLastSyncedAt(new Date().toISOString());
+          setFirebaseSyncError(null);
+        } catch (err) {
+          setFirebaseSyncError(formatFirestoreErrorMessage(err));
+        }
       }
 
       setStatusMessage({
@@ -621,8 +735,13 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       setRoster(data.roster);
       setStats((prev) => ({ ...prev, totalStudents: data.roster.length }));
       if (firebaseUser && firebaseUser.emailVerified) {
-        await deleteRosterStudentFromFirestore(firebaseUser.uid, nis);
-        setLastSyncedAt(new Date().toISOString());
+        try {
+          await deleteRosterStudentFromFirestore(firebaseUser.uid, nis);
+          setLastSyncedAt(new Date().toISOString());
+          setFirebaseSyncError(null);
+        } catch (err) {
+          setFirebaseSyncError(formatFirestoreErrorMessage(err));
+        }
       }
     }
   }
@@ -641,7 +760,12 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     if (res.ok) {
       setAllowRetake(next);
       if (firebaseUser && firebaseUser.emailVerified) {
-        await updateRetakeSettingInFirestore(firebaseUser, next);
+        try {
+          await updateRetakeSettingInFirestore(firebaseUser, next);
+          setFirebaseSyncError(null);
+        } catch (err) {
+          setFirebaseSyncError(formatFirestoreErrorMessage(err));
+        }
       }
     }
   }
@@ -649,6 +773,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   async function handleManualFirebaseSync() {
     if (!firebaseUser || !teacherToken) return;
     setStatusMessage(null);
+    setFirebaseSyncError(null);
     setSyncingFirebase(true);
     try {
       await ensureTeacherWorkspaceProfile(firebaseUser, {
@@ -661,18 +786,29 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         roster,
         isCustomRoster ? 'excel' : 'manual',
         'Sinkronisasi Portal Pengawas',
-        true
+        true,
+        allowRetake
       );
       await syncSubmissionsToFirestore(firebaseUser, submissions);
+      if (bankData) {
+        const customQs = Object.values(bankData.questions)
+          .flat()
+          .filter((q) => q.sourceType && q.sourceType !== 'builtin');
+        if (customQs.length > 0) {
+          await syncCustomQuestionsToFirestore(firebaseUser, customQs, allowRetake);
+        }
+      }
       setLastSyncedAt(new Date().toISOString());
       setStatusMessage({
         type: 'success',
-        text: 'Seluruh daftar token & hasil nilai berhasil disinkronkan ke Firebase Firestore.',
+        text: 'Seluruh daftar token, soal tambahan & hasil nilai berhasil disinkronkan ke Firebase Firestore.',
       });
     } catch (err) {
+      const msg = formatFirestoreErrorMessage(err);
+      setFirebaseSyncError(msg);
       setStatusMessage({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Gagal menyinkronkan ke Firebase.',
+        text: msg,
       });
     } finally {
       setSyncingFirebase(false);
@@ -780,6 +916,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
   // Render First-Run Setup or Login if not authenticated
   if (!teacherToken) {
+    const combinedAuthError = authError || googleAuthError;
     return (
       <main className="mx-auto max-w-md px-4 py-12 sm:px-6">
         <div className="rounded-xl border border-slate-200 bg-white p-6 sm:p-8">
@@ -802,15 +939,64 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           </div>
 
           <div className="mt-6 space-y-3">
-            <GoogleSignInButton
-              onClick={() => void handleGoogleLoginClick()}
-              disabled={googleSigningIn}
-              label={googleSigningIn ? 'Menghubungkan Google...' : 'Sign in with Google'}
-            />
+            {autoLoginBusy ? (
+              <div className="flex items-center justify-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs font-semibold text-blue-800">
+                <RefreshCw className="h-4 w-4 animate-spin" />
+                <span>Memulihkan sesi Google Firebase Anda...</span>
+              </div>
+            ) : firebaseUser ? (
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  disabled={googleSigningIn}
+                  onClick={() => void handleContinueCurrentGoogleClick()}
+                  className="w-full rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors"
+                >
+                  {googleSigningIn
+                    ? 'Membuka Portal...'
+                    : `Masuk sebagai ${firebaseUser.email || 'Pengawas Google'}`}
+                </button>
+                <GoogleSignInButton
+                  onClick={() => void handleGoogleLoginClick()}
+                  disabled={googleSigningIn}
+                  label="Ganti Akun Google Lain"
+                />
+              </div>
+            ) : (
+              <GoogleSignInButton
+                onClick={() => void handleGoogleLoginClick()}
+                disabled={googleSigningIn}
+                label={googleSigningIn ? 'Menghubungkan Google...' : 'Sign in with Google'}
+              />
+            )}
+
             <p className="text-[11px] leading-relaxed text-slate-500 text-center">
               Masuk dengan Google untuk menyinkronkan data ke Firebase Firestore serta membaca &amp;
               menyimpan Excel/Sheets di Google Drive Anda.
             </p>
+
+            {combinedAuthError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                <span>{combinedAuthError}</span>
+              </div>
+            )}
+
+            {(firebaseConnState.status === 'offline' || firebaseConnState.status === 'error') && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-[11px] text-amber-900">
+                <span>Firestore: {firebaseConnState.detail}</span>
+                <button
+                  type="button"
+                  onClick={() => void testConnection()}
+                  className="shrink-0 font-semibold text-amber-950 underline"
+                >
+                  Uji Ulang
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="relative my-6">
@@ -826,6 +1012,14 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
           {!authStatus.loading && (
             <form onSubmit={handleSetupOrLogin} className="space-y-4">
+              {authStatus.usesEnvPasscode && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-[11px] leading-relaxed text-slate-600">
+                  Kode sandi lokal dikelola melalui konfigurasi server. Disarankan masuk langsung
+                  menggunakan tombol <strong className="text-slate-800">Sign in with Google</strong>{' '}
+                  di atas jika Anda belum menerima kode sandi khusus.
+                </div>
+              )}
+
               <div>
                 <label
                   htmlFor="proctor-passcode"
@@ -866,16 +1060,6 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                     placeholder="Ketik ulang kode sandi"
                     className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
                   />
-                </div>
-              )}
-
-              {authError && (
-                <div
-                  role="alert"
-                  className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800"
-                >
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
-                  <span>{authError}</span>
                 </div>
               )}
 
@@ -1020,8 +1204,9 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
               <p className="mt-0.5 text-xs text-slate-600">
                 Terhubung sebagai{' '}
                 <strong className="font-semibold text-slate-900">{firebaseUser.email}</strong>
+                {` · ${firebaseConnState.detail}`}
                 {workspaceAccessToken
-                  ? ' · Akses Google Drive & Sheets aktif'
+                  ? ' · Akses Drive & Sheets aktif'
                   : ' · Klik Hubungkan Drive untuk membaca/menyimpan file'}
                 {lastSyncedAt
                   ? ` · Terakhir sinkron ${new Date(lastSyncedAt).toLocaleTimeString('id-ID')}`
@@ -1032,6 +1217,19 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                 Masuk dengan Google untuk menyinkronkan data token &amp; nilai ke Firebase serta
                 mengimpor/ekspor langsung ke Google Sheets &amp; Drive Anda.
               </p>
+            )}
+            {firebaseSyncError && (
+              <div className="mt-1.5 flex items-center gap-2 text-xs text-red-700">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{firebaseSyncError}</span>
+                <button
+                  type="button"
+                  onClick={() => void testConnection()}
+                  className="font-semibold underline"
+                >
+                  Uji Koneksi
+                </button>
+              </div>
             )}
             {lastSheetUrl && (
               <a
@@ -1048,18 +1246,12 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {!firebaseUser || !workspaceAccessToken ? (
+          {!firebaseUser ? (
             <div className="w-56">
               <GoogleSignInButton
                 onClick={() => void handleGoogleLoginClick()}
                 disabled={googleSigningIn}
-                label={
-                  googleSigningIn
-                    ? 'Menghubungkan...'
-                    : firebaseUser
-                    ? 'Hubungkan Drive & Sheets'
-                    : 'Sign in with Google'
-                }
+                label={googleSigningIn ? 'Menghubungkan...' : 'Sign in with Google'}
               />
             </div>
           ) : (
@@ -1073,6 +1265,17 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                 <RefreshCw className={`h-3.5 w-3.5 ${syncingFirebase ? 'animate-spin' : ''}`} />
                 <span>{syncingFirebase ? 'Menyinkronkan...' : 'Sinkronkan Firebase'}</span>
               </button>
+              {!workspaceAccessToken && (
+                <button
+                  type="button"
+                  disabled={googleSigningIn}
+                  onClick={() => void handleGoogleLoginClick()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>{googleSigningIn ? 'Menghubungkan...' : 'Hubungkan Drive & Sheets'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onDisconnectGoogle}
@@ -1154,7 +1357,8 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                 : 'text-slate-600 hover:text-slate-950'
             }`}
           >
-            Bank Soal &amp; Kunci (87)
+            Bank Soal &amp; Kunci (
+            {bankData ? bankData.subjects.reduce((sum, s) => sum + s.questionCount, 0) : 87})
           </button>
         </div>
 
@@ -1492,65 +1696,23 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
       {/* Tab 3: Question Bank & Keys */}
       {activeTab === 'questions' && bankData && (
-        <section className="mt-6 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-1 rounded-lg bg-slate-200/70 p-1">
-              {bankData.subjects.map((sub) => (
-                <button
-                  key={sub.id}
-                  type="button"
-                  onClick={() => setBankSubject(sub.id)}
-                  className={`whitespace-nowrap rounded-md px-3.5 py-1.5 text-xs font-semibold ${
-                    bankSubject === sub.id
-                      ? 'bg-white text-slate-950 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-950'
-                  }`}
-                >
-                  {sub.name} ({sub.questionCount})
-                </button>
-              ))}
-            </div>
-            <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
-              <BookOpen className="h-4 w-4" />
-              {bankData.subjects.find((s) => s.id === bankSubject)?.sourceLabel}
-            </span>
-          </div>
-
-          <div className="space-y-3">
-            {bankData.questions[bankSubject].map((q) => (
-              <article key={q.id} className="rounded-xl border border-slate-200 bg-white p-5">
-                <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
-                  <span className="font-mono font-bold text-slate-700 tabular-nums">
-                    No. {q.number} · {q.topic}
-                  </span>
-                  <span className="font-semibold text-emerald-700">Kunci: {q.correctAnswer}</span>
-                </div>
-                <p className="mt-2 font-serif text-base text-slate-900 whitespace-pre-line">
-                  {q.stem}
-                </p>
-                <div className="mt-3 grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
-                  {q.options.map((opt) => (
-                    <div
-                      key={opt.key}
-                      className={`rounded-lg border px-3 py-2 ${
-                        opt.key === q.correctAnswer
-                          ? 'border-emerald-300 bg-emerald-50/70 font-semibold text-emerald-950'
-                          : 'border-slate-200 bg-slate-50 text-slate-700'
-                      }`}
-                    >
-                      {opt.key}. {opt.text}
-                    </div>
-                  ))}
-                </div>
-                {q.explanation && (
-                  <p className="mt-2.5 text-xs text-slate-600">
-                    <strong className="text-slate-800">Pembahasan:</strong> {q.explanation}
-                  </p>
-                )}
-              </article>
-            ))}
-          </div>
-        </section>
+        <QuestionBankTab
+          teacherToken={teacherToken}
+          firebaseUser={firebaseUser}
+          allowRetake={allowRetake}
+          subjects={bankData.subjects}
+          questions={bankData.questions}
+          onBankUpdated={(subjects, questions) => {
+            setBankData({ subjects, questions });
+            onQuestionsChanged();
+          }}
+          onStatus={(msg) => setStatusMessage(msg)}
+          onSyncedNow={() => {
+            setLastSyncedAt(new Date().toISOString());
+            setFirebaseSyncError(null);
+          }}
+          onFirebaseError={(msg) => setFirebaseSyncError(msg)}
+        />
       )}
 
       {/* Submission & Violation Detail Modal */}

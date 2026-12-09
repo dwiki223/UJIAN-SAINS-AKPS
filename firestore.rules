@@ -189,6 +189,59 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidCustomQuestion(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'questionId',
+          'subject',
+          'topic',
+          'stem',
+          'optionA',
+          'optionB',
+          'optionC',
+          'optionD',
+          'correctAnswer',
+          'explanation',
+          'sourceType',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'questionId',
+          'subject',
+          'topic',
+          'stem',
+          'optionA',
+          'optionB',
+          'optionC',
+          'optionD',
+          'correctAnswer',
+          'explanation',
+          'sourceType',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.questionId)
+        && data.subject is string && data.subject.size() <= 16
+        && data.subject in ['matematika', 'ipa', 'ips']
+        && data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 80
+        && data.stem is string && data.stem.size() >= 1 && data.stem.size() <= 4000
+        && data.optionA is string && data.optionA.size() >= 1 && data.optionA.size() <= 1000
+        && data.optionB is string && data.optionB.size() >= 1 && data.optionB.size() <= 1000
+        && data.optionC is string && data.optionC.size() >= 1 && data.optionC.size() <= 1000
+        && data.optionD is string && data.optionD.size() >= 1 && data.optionD.size() <= 1000
+        && data.correctAnswer is string && data.correctAnswer.size() <= 2
+        && data.correctAnswer in ['A', 'B', 'C', 'D']
+        && data.explanation is string && data.explanation.size() <= 2000
+        && data.sourceType is string && data.sourceType.size() <= 16
+        && data.sourceType in ['manual', 'pdf', 'word']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
       allow list: if isVerified() && existing().ownerId == request.auth.uid;
@@ -262,6 +315,42 @@ service cloud.firestore {
         // Terminal snapshot: scores and results cannot be mutated after creation
         allow update: if false;
         allow delete: if isValidId(userId) && isValidId(submissionId) && isParentOwner(userId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /questions/{questionId} {
+        allow get: if isValidId(userId) && isValidId(questionId) && isParentOwner(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(questionId)
+          && isOwner(userId)
+          && isValidCustomQuestion(incoming())
+          && incoming().questionId == questionId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isParentOwnerAfter(userId);
+        allow update: if isValidId(userId)
+          && isValidId(questionId)
+          && isOwner(userId)
+          && isValidCustomQuestion(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().questionId == existing().questionId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'subject',
+            'topic',
+            'stem',
+            'optionA',
+            'optionB',
+            'optionC',
+            'optionD',
+            'correctAnswer',
+            'explanation',
+            'sourceType',
+            'updatedAt'
+          ])
+          && isParentOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(questionId) && isParentOwner(userId) && existing().ownerId == request.auth.uid;
       }
     }
   }

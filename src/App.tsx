@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { Navbar, type AppView } from './components/Navbar.tsx';
 import { RulesModal } from './components/RulesModal.tsx';
@@ -21,6 +21,26 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [workspaceAccessToken, setWorkspaceAccessToken] = useState<string | null>(null);
+  const [autoLoginBusy, setAutoLoginBusy] = useState(false);
+  const [googleAuthError, setGoogleAuthError] = useState<string | null>(null);
+  const manualLoggedOutRef = useRef(false);
+
+  const refreshSubjects = useCallback(() => {
+    fetch('/api/subjects')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { subjects?: SubjectMeta[] } | null) => {
+        if (data?.subjects && data.subjects.length > 0) {
+          setSubjects(data.subjects);
+        }
+      })
+      .catch(() => {
+        // Fallback to static metadata if offline
+      });
+  }, []);
+
+  useEffect(() => {
+    refreshSubjects();
+  }, [refreshSubjects]);
 
   useEffect(() => {
     const unsubscribe = initAuth(
@@ -38,55 +58,73 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    fetch('/api/subjects')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { subjects?: SubjectMeta[] } | null) => {
-        if (active && data?.subjects && data.subjects.length > 0) {
-          setSubjects(data.subjects);
-        }
-      })
-      .catch(() => {
-        // Fallback to static metadata if offline
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const handleConnectGoogle = useCallback(async (): Promise<{
-    user: User;
-    accessToken: string;
-    serverToken?: string;
-  }> => {
-    const { user, accessToken } = await googleSignIn();
-    setFirebaseUser(user);
-    setWorkspaceAccessToken(accessToken);
-
+  const exchangeFirebaseTokenForTeacherSession = useCallback(async (user: User): Promise<string> => {
     const idToken = await user.getIdToken();
     const res = await fetch('/api/teacher/google-login', {
       method: 'POST',
       headers: { Authorization: `Bearer ${idToken}` },
     });
 
-    if (res.ok) {
-      const data = (await res.json()) as { token?: string };
-      if (data.token) {
-        setTeacherToken(data.token);
-        return { user, accessToken, serverToken: data.token };
-      }
-    } else {
-      const errData = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!teacherToken) {
-        throw new Error(errData.error || 'Gagal memverifikasi akun Google ke server.');
-      }
+    const data = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
+    if (!res.ok || !data.token) {
+      throw new Error(data.error || 'Gagal memverifikasi akun Google ke server Portal Pengawas.');
     }
+    setTeacherToken(data.token);
+    setGoogleAuthError(null);
+    return data.token;
+  }, []);
 
-    return { user, accessToken };
-  }, [teacherToken]);
+  // Automatically restore Portal Pengawas session when Firebase Auth session is already active
+  useEffect(() => {
+    if (!authReady || !firebaseUser || teacherToken || manualLoggedOutRef.current) return;
+    let active = true;
+    setAutoLoginBusy(true);
+    exchangeFirebaseTokenForTeacherSession(firebaseUser)
+      .catch((err) => {
+        if (active) {
+          setGoogleAuthError(
+            err instanceof Error ? err.message : 'Gagal memulihkan sesi pengawas Google.'
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setAutoLoginBusy(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [authReady, firebaseUser, teacherToken, exchangeFirebaseTokenForTeacherSession]);
+
+  const handleConnectGoogle = useCallback(async (): Promise<{
+    user: User;
+    accessToken: string | null;
+    serverToken?: string;
+  }> => {
+    manualLoggedOutRef.current = false;
+    setGoogleAuthError(null);
+    const { user, accessToken } = await googleSignIn();
+    setFirebaseUser(user);
+    setWorkspaceAccessToken(accessToken);
+
+    const serverToken = await exchangeFirebaseTokenForTeacherSession(user);
+    return { user, accessToken, serverToken };
+  }, [exchangeFirebaseTokenForTeacherSession]);
+
+  const handleContinueWithCurrentGoogle = useCallback(async (): Promise<{
+    user: User;
+    serverToken: string;
+  }> => {
+    if (!firebaseUser) {
+      throw new Error('Tidak ada sesi Google aktif.');
+    }
+    manualLoggedOutRef.current = false;
+    setGoogleAuthError(null);
+    const serverToken = await exchangeFirebaseTokenForTeacherSession(firebaseUser);
+    return { user: firebaseUser, serverToken };
+  }, [firebaseUser, exchangeFirebaseTokenForTeacherSession]);
 
   const handleTeacherLogout = useCallback(async () => {
+    manualLoggedOutRef.current = true;
     setTeacherToken(null);
     setWorkspaceAccessToken(null);
     if (firebaseUser) {
@@ -114,6 +152,8 @@ export default function App() {
           setActiveView(view);
           if (view === 'teacher') {
             setFinishedSubmission(null);
+          } else {
+            refreshSubjects();
           }
         }}
         onOpenRules={() => setRulesOpen(true)}
@@ -129,8 +169,12 @@ export default function App() {
             authReady={authReady}
             firebaseUser={firebaseUser}
             workspaceAccessToken={workspaceAccessToken}
+            autoLoginBusy={autoLoginBusy}
+            googleAuthError={googleAuthError}
             onConnectGoogle={handleConnectGoogle}
+            onContinueCurrentGoogle={handleContinueWithCurrentGoogle}
             onDisconnectGoogle={() => void logoutGoogle()}
+            onQuestionsChanged={refreshSubjects}
           />
         ) : finishedSubmission ? (
           <ExamResultView

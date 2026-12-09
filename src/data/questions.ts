@@ -1349,8 +1349,8 @@ export const QUESTIONS: Record<SubjectId, Question[]> = {
   ],
 };
 
-export function getPublicQuestions(subject: SubjectId) {
-  return QUESTIONS[subject].map(({ id, number, subject: sub, topic, stem, options }) => ({
+export function buildPublicQuestionsFromList(list: Question[]) {
+  return list.map(({ id, number, subject: sub, topic, stem, options }) => ({
     id,
     number,
     subject: sub,
@@ -1358,4 +1358,8 @@ export function getPublicQuestions(subject: SubjectId) {
     stem,
     options,
   }));
+}
+
+export function getPublicQuestions(subject: SubjectId) {
+  return buildPublicQuestionsFromList(QUESTIONS[subject]);
 }

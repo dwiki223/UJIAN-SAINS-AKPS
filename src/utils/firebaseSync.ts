@@ -14,7 +14,13 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase.ts';
-import type { ExamSubmission, StudentIdentity, SubjectId } from '../types/exam.ts';
+import type {
+  ExamSubmission,
+  OptionKey,
+  Question,
+  StudentIdentity,
+  SubjectId,
+} from '../types/exam.ts';
 
 export type RosterSourceType = 'manual' | 'excel' | 'google_sheets' | 'google_drive';
 
@@ -23,6 +29,7 @@ export interface FirestoreWorkspaceState {
   lastSyncedAt?: string;
   roster: StudentIdentity[];
   submissions: ExamSubmission[];
+  customQuestions: Question[];
 }
 
 function stableHash(input: string): string {
@@ -47,6 +54,14 @@ export function toFirestoreSubmissionId(id: string): string {
   return `sub_${clean || 'exam'}_${stableHash(id)}`.slice(0, 128);
 }
 
+export function toFirestoreQuestionId(id: string): string {
+  const clean = id.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+  if (/^[a-zA-Z0-9_-]{1,128}$/.test(clean) && clean === id.trim()) {
+    return clean;
+  }
+  return `qst_${clean || 'soal'}_${stableHash(id)}`.slice(0, 128);
+}
+
 function clampStr(value: string | undefined | null, maxLen: number, fallback = ''): string {
   const trimmed = (value ?? '').trim();
   if (!trimmed) return fallback.slice(0, maxLen);
@@ -56,6 +71,16 @@ function clampStr(value: string | undefined | null, maxLen: number, fallback = '
 function clampAllowedSubject(val?: string): SubjectId | 'semua' {
   if (val === 'matematika' || val === 'ipa' || val === 'ips') return val;
   return 'semua';
+}
+
+function clampSubject(val?: string): SubjectId {
+  if (val === 'matematika' || val === 'ipa' || val === 'ips') return val;
+  return 'matematika';
+}
+
+function clampOptionKey(val?: string): OptionKey {
+  if (val === 'A' || val === 'B' || val === 'C' || val === 'D') return val;
+  return 'A';
 }
 
 export async function ensureTeacherWorkspaceProfile(
@@ -123,6 +148,7 @@ export async function loadTeacherFirestoreState(uid: string): Promise<FirestoreW
   const userPath = `users/${uid}`;
   const rosterPath = `users/${uid}/roster`;
   const submissionsPath = `users/${uid}/submissions`;
+  const questionsPath = `users/${uid}/questions`;
 
   let allowRetake: boolean | undefined;
   let lastSyncedAt: string | undefined;
@@ -174,10 +200,7 @@ export async function loadTeacherFirestoreState(uid: string): Promise<FirestoreW
     const subSnap = await getDocs(sq);
     subSnap.forEach((docSnap) => {
       const d = docSnap.data();
-      const subject =
-        d.subject === 'matematika' || d.subject === 'ipa' || d.subject === 'ips'
-          ? d.subject
-          : 'matematika';
+      const subject = clampSubject(typeof d.subject === 'string' ? d.subject : undefined);
       submissions.push({
         id: typeof d.submissionId === 'string' ? d.submissionId : docSnap.id,
         nis: String(d.nis ?? ''),
@@ -206,7 +229,46 @@ export async function loadTeacherFirestoreState(uid: string): Promise<FirestoreW
     handleFirestoreError(error, OperationType.LIST, submissionsPath);
   }
 
-  return { allowRetake, lastSyncedAt, roster, submissions };
+  const customQuestions: Question[] = [];
+  try {
+    const qq = query(
+      collection(db, questionsPath),
+      where('ownerId', '==', uid),
+      limit(500)
+    );
+    const qSnap = await getDocs(qq);
+    qSnap.forEach((docSnap) => {
+      const d = docSnap.data();
+      const sourceType =
+        d.sourceType === 'pdf' || d.sourceType === 'word' || d.sourceType === 'manual'
+          ? d.sourceType
+          : 'manual';
+      if (typeof d.stem === 'string' && typeof d.optionA === 'string') {
+        customQuestions.push({
+          id: typeof d.questionId === 'string' ? d.questionId : docSnap.id,
+          number: 0,
+          subject: clampSubject(typeof d.subject === 'string' ? d.subject : undefined),
+          topic: typeof d.topic === 'string' && d.topic ? d.topic : 'Tambahan',
+          stem: d.stem,
+          options: [
+            { key: 'A', text: String(d.optionA ?? '') },
+            { key: 'B', text: String(d.optionB ?? '') },
+            { key: 'C', text: String(d.optionC ?? '') },
+            { key: 'D', text: String(d.optionD ?? '') },
+          ],
+          correctAnswer: clampOptionKey(
+            typeof d.correctAnswer === 'string' ? d.correctAnswer : undefined
+          ),
+          explanation: typeof d.explanation === 'string' ? d.explanation : '',
+          sourceType,
+        });
+      }
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, questionsPath);
+  }
+
+  return { allowRetake, lastSyncedAt, roster, submissions, customQuestions };
 }
 
 export async function syncRosterToFirestore(
@@ -214,13 +276,14 @@ export async function syncRosterToFirestore(
   roster: StudentIdentity[],
   sourceType: RosterSourceType,
   sourceLabel: string,
-  replaceAll: boolean
+  replaceAll: boolean,
+  allowRetake = true
 ): Promise<number> {
   const uid = user.uid;
   const rosterPath = `users/${uid}/roster`;
 
   await ensureTeacherWorkspaceProfile(user, {
-    allowRetake: true,
+    allowRetake,
     totalRosterCount: roster.length,
     totalSubmissionsCount: 0,
   });
@@ -238,7 +301,6 @@ export async function syncRosterToFirestore(
   }
 
   const desiredIds = new Set<string>();
-  const ops: Array<() => void> = [];
   let batch = writeBatch(db);
   let batchOps = 0;
   let written = 0;
@@ -322,7 +384,6 @@ export async function syncRosterToFirestore(
   }
 
   await commitIfNeeded(true);
-  void ops;
   return written;
 }
 
@@ -370,10 +431,7 @@ export async function syncSubmissionsToFirestore(
       studentName: clampStr(sub.studentName, 80, 'Peserta'),
       className: clampStr(sub.className, 24, '-'),
       token: clampStr(sub.token, 32, 'TOKEN'),
-      subject:
-        sub.subject === 'matematika' || sub.subject === 'ipa' || sub.subject === 'ips'
-          ? sub.subject
-          : 'matematika',
+      subject: clampSubject(sub.subject),
       subjectName: clampStr(sub.subjectName, 60, 'Mata Pelajaran'),
       score: Math.max(0, Math.min(100, Number(sub.score) || 0)),
       correctCount: Math.max(0, Math.min(500, Math.round(sub.correctCount || 0))),
@@ -414,14 +472,118 @@ export async function syncSubmissionsToFirestore(
   return createdCount;
 }
 
+export async function syncCustomQuestionsToFirestore(
+  user: User,
+  questions: Question[],
+  allowRetake = true
+): Promise<number> {
+  if (questions.length === 0) return 0;
+  const uid = user.uid;
+  const questionsPath = `users/${uid}/questions`;
+
+  await ensureTeacherWorkspaceProfile(user, {
+    allowRetake,
+    totalRosterCount: 0,
+    totalSubmissionsCount: 0,
+  });
+
+  const existingIds = new Set<string>();
+  try {
+    const snap = await getDocs(
+      query(collection(db, questionsPath), where('ownerId', '==', uid), limit(500))
+    );
+    snap.forEach((docSnap) => existingIds.add(docSnap.id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, questionsPath);
+  }
+
+  let batch = writeBatch(db);
+  let batchOps = 0;
+  let createdCount = 0;
+
+  for (const q of questions) {
+    const docId = toFirestoreQuestionId(q.id);
+    if (existingIds.has(docId)) continue;
+
+    const optMap = new Map(q.options.map((o) => [o.key, o.text]));
+    const sourceType =
+      q.sourceType === 'pdf' || q.sourceType === 'word' || q.sourceType === 'manual'
+        ? q.sourceType
+        : 'manual';
+
+    const ref = doc(db, questionsPath, docId);
+    batch.set(ref, {
+      ownerId: uid,
+      questionId: docId,
+      subject: clampSubject(q.subject),
+      topic: clampStr(q.topic, 80, 'Tambahan'),
+      stem: clampStr(q.stem, 4000, 'Pertanyaan'),
+      optionA: clampStr(optMap.get('A'), 1000, 'Pilihan A'),
+      optionB: clampStr(optMap.get('B'), 1000, 'Pilihan B'),
+      optionC: clampStr(optMap.get('C'), 1000, 'Pilihan C'),
+      optionD: clampStr(optMap.get('D'), 1000, 'Pilihan D'),
+      correctAnswer: clampOptionKey(q.correctAnswer),
+      explanation: clampStr(q.explanation, 2000, ''),
+      sourceType,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batchOps += 1;
+    createdCount += 1;
+
+    if (batchOps >= 400) {
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, questionsPath);
+      }
+      batch = writeBatch(db);
+      batchOps = 0;
+    }
+  }
+
+  if (batchOps > 0) {
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, questionsPath);
+    }
+  }
+
+  return createdCount;
+}
+
+export async function deleteCustomQuestionFromFirestore(
+  uid: string,
+  questionId: string
+): Promise<void> {
+  const docId = toFirestoreQuestionId(questionId);
+  const path = `users/${uid}/questions/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'questions', docId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function updateRetakeSettingInFirestore(
   user: User,
   allowRetake: boolean
 ): Promise<void> {
   const uid = user.uid;
   const userPath = `users/${uid}`;
+  const ref = doc(db, 'users', uid);
   try {
-    await updateDoc(doc(db, 'users', uid), {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await ensureTeacherWorkspaceProfile(user, {
+        allowRetake,
+        totalRosterCount: 0,
+        totalSubmissionsCount: 0,
+      });
+      return;
+    }
+    await updateDoc(ref, {
       allowRetake: Boolean(allowRetake),
       updatedAt: serverTimestamp(),
     });

@@ -273,6 +273,111 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "CustomQuestion": {
+      "title": "CustomQuestion",
+      "description": "Butir soal pilihan ganda tambahan yang dibuat manual atau diimpor dari PDF/Word oleh pengawas.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID pengawas pemilik soal."
+        },
+        "questionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID unik soal tambahan."
+        },
+        "subject": {
+          "type": "string",
+          "enum": ["matematika", "ipa", "ips"],
+          "maxLength": 16,
+          "description": "ID mata pelajaran."
+        },
+        "topic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Topik atau materi soal."
+        },
+        "stem": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "Teks pertanyaan soal."
+        },
+        "optionA": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Teks pilihan A."
+        },
+        "optionB": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Teks pilihan B."
+        },
+        "optionC": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Teks pilihan C."
+        },
+        "optionD": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Teks pilihan D."
+        },
+        "correctAnswer": {
+          "type": "string",
+          "enum": ["A", "B", "C", "D"],
+          "maxLength": 2,
+          "description": "Kunci jawaban benar."
+        },
+        "explanation": {
+          "type": "string",
+          "maxLength": 2000,
+          "description": "Pembahasan jawaban opsional."
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["manual", "pdf", "word"],
+          "maxLength": 16,
+          "description": "Sumber pembuatan soal."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp saat soal dibuat."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp saat soal diperbarui."
+        }
+      },
+      "required": [
+        "ownerId",
+        "questionId",
+        "subject",
+        "topic",
+        "stem",
+        "optionA",
+        "optionB",
+        "optionC",
+        "optionD",
+        "correctAnswer",
+        "explanation",
+        "sourceType",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -287,6 +392,10 @@
     "/users/{userId}/submissions/{submissionId}": {
       "schema": { "$ref": "#/entities/ExamResultRecord" },
       "description": "Subkoleksi arsip hasil ujian otomatis dan log pelanggaran milik pengawas."
+    },
+    "/users/{userId}/questions/{questionId}": {
+      "schema": { "$ref": "#/entities/CustomQuestion" },
+      "description": "Subkoleksi bank soal tambahan (manual atau impor PDF/Word) milik pengawas."
     }
   }
 }
