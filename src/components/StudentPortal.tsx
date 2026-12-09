@@ -8,7 +8,6 @@ import {
   Globe2,
   KeyRound,
   Lock,
-  UserCheck,
 } from 'lucide-react';
 import type { PublicQuestion, SubjectId, SubjectMeta } from '../types/exam.ts';
 
@@ -46,7 +45,6 @@ function getSubjectIcon(id: SubjectId) {
 
 export const StudentPortal: React.FC<StudentPortalProps> = ({ subjects, onStartExam }) => {
   const [selectedSubject, setSelectedSubject] = useState<SubjectId>('matematika');
-  const [identifier, setIdentifier] = useState('');
   const [token, setToken] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -74,8 +72,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ subjects, onStartE
     e.preventDefault();
     setError(null);
 
-    if (!identifier.trim() || !token.trim()) {
-      setError('Masukkan NIS atau Nama Lengkap beserta Token ujian Anda.');
+    if (!token.trim()) {
+      setError('Masukkan Token ujian Anda terlebih dahulu.');
       return;
     }
 
@@ -85,7 +83,6 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ subjects, onStartE
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          identifier: identifier.trim(),
           token: token.trim(),
           subject: selectedSubject,
         }),
@@ -93,7 +90,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ subjects, onStartE
 
       const data = (await response.json()) as Partial<StartedExamPayload> & { error?: string };
       if (!response.ok || !data.sessionToken || !data.questions || !data.subjectMeta || !data.student) {
-        setError(data.error || 'Gagal memverifikasi identitas dan token siswa.');
+        setError(data.error || 'Token ujian tidak valid atau tidak terdaftar.');
         setSubmitting(false);
         return;
       }
@@ -132,8 +129,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ subjects, onStartE
           Portal Ujian Online &amp; Penilaian Otomatis
         </h1>
         <p className="mt-2.5 text-sm leading-relaxed text-slate-600 sm:text-base">
-          Pilih mata pelajaran yang diujikan, lalu verifikasi identitas dan token peserta untuk
-          memulai sesi ujian dengan pengunci layar anti-kecurangan.
+          Pilih mata pelajaran yang diujikan, lalu masukkan token peserta untuk memulai sesi ujian
+          dengan pengunci layar anti-kecurangan.
         </p>
       </div>
 
@@ -216,15 +213,16 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ subjects, onStartE
           </div>
         </section>
 
-        {/* Right Column: Student Identity & Token Verification */}
+        {/* Right Column: Token-Only Student Verification */}
         <section className="lg:col-span-5" aria-labelledby="verifikasi-token-heading">
           <div className="rounded-xl border border-slate-200 bg-white p-6">
             <div className="border-b border-slate-200 pb-4">
               <h2 id="verifikasi-token-heading" className="text-base font-bold text-slate-900">
-                2. Verifikasi Identitas &amp; Token
+                2. Masukkan Token Ujian
               </h2>
               <p className="mt-1 text-xs text-slate-500">
-                Cocokkan identitas peserta dengan token pada daftar Excel sekolah.
+                Cukup masukkan token peserta. Identitas Anda (Nama, NIS, dan Kelas) terhubung
+                otomatis dari daftar Excel / Google Sheets sekolah.
               </p>
             </div>
 
@@ -242,29 +240,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ subjects, onStartE
 
             <form onSubmit={handleSubmit} className="mt-5 space-y-4" noValidate>
               <div>
-                <label
-                  htmlFor="student-identifier"
-                  className="block text-sm font-semibold text-slate-800"
-                >
-                  NIS atau Nama Lengkap
-                </label>
-                <div className="relative mt-1.5">
-                  <UserCheck className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                  <input
-                    id="student-identifier"
-                    type="text"
-                    value={identifier}
-                    onChange={(e) => setIdentifier(e.target.value)}
-                    placeholder="Contoh: 2026001 atau Ahmad Fauzan"
-                    autoComplete="off"
-                    className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pl-10 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
-                  />
-                </div>
-              </div>
-
-              <div>
                 <label htmlFor="exam-token" className="block text-sm font-semibold text-slate-800">
-                  Token Ujian
+                  Token Ujian Siswa
                 </label>
                 <div className="relative mt-1.5">
                   <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -275,7 +252,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ subjects, onStartE
                     onChange={(e) => setToken(e.target.value.toUpperCase())}
                     placeholder="Contoh: UJIAN-8A01"
                     autoComplete="off"
-                    className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pl-10 pr-3 font-mono text-sm uppercase tracking-wider text-slate-900 placeholder:font-sans placeholder:normal-case placeholder:tracking-normal placeholder:text-slate-400 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
+                    className="w-full rounded-lg border border-slate-300 bg-white py-3 pl-10 pr-3 font-mono text-base uppercase tracking-wider text-slate-900 placeholder:font-sans placeholder:text-sm placeholder:normal-case placeholder:tracking-normal placeholder:text-slate-400 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-700/20"
                   />
                 </div>
               </div>
@@ -308,14 +285,14 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ subjects, onStartE
                   className="text-xs font-semibold text-blue-700 hover:underline"
                 >
                   {showDemoList
-                    ? 'Sembunyikan daftar akun uji coba'
-                    : 'Lihat contoh identitas & token uji coba (data awal)'}
+                    ? 'Sembunyikan daftar token uji coba'
+                    : 'Lihat contoh token uji coba (data awal)'}
                 </button>
                 {showDemoList && (
                   <div className="mt-3 space-y-2">
                     <p className="text-xs text-slate-500">
-                      Klik salah satu peserta untuk mengisi formulir otomatis (data ini akan
-                      tergantikan begitu guru mengunggah file Excel siswa):
+                      Klik salah satu peserta untuk mengisi token otomatis (data ini tergantikan
+                      saat guru mengimpor Excel/Google Sheets siswa):
                     </p>
                     <div className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-slate-50">
                       {demoSamples.map((sample) => (
@@ -323,7 +300,6 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ subjects, onStartE
                           key={sample.nis}
                           type="button"
                           onClick={() => {
-                            setIdentifier(sample.nis);
                             setToken(sample.token);
                             setError(null);
                           }}

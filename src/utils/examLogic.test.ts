@@ -75,6 +75,28 @@ test('verifyStudentToken rejects wrong token, unknown identity, and restricted s
   assert.equal(emptyInput.ok, false);
 });
 
+test('verifyStudentToken authenticates student using token alone and resolves identity', () => {
+  const tokenOnly = verifyStudentToken(SAMPLE_ROSTER, {
+    token: '  tkn-8a01 ',
+    subject: 'matematika',
+  });
+  assert.equal(tokenOnly.ok, true);
+  assert.equal(tokenOnly.student?.nis, '2026001');
+  assert.equal(tokenOnly.student?.name, 'Ahmad Fauzan');
+
+  const restrictedTokenOnly = verifyStudentToken(SAMPLE_ROSTER, {
+    token: 'IPA-8B02',
+    subject: 'ips',
+  });
+  assert.equal(restrictedTokenOnly.ok, false);
+
+  const unknownTokenOnly = verifyStudentToken(SAMPLE_ROSTER, {
+    token: 'TIDAK-ADA',
+    subject: 'ipa',
+  });
+  assert.equal(unknownTokenOnly.ok, false);
+});
+
 test('gradeExamSubmission computes accurate score, counts, and pass/fail predicate', () => {
   const mtkQuestions = QUESTIONS.matematika;
   const allCorrect: Record<string, 'A' | 'B' | 'C' | 'D'> = {};

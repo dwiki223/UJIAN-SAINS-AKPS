@@ -15,16 +15,8 @@ export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/spreadsheets',
 ] as const;
 
-const configWithDb = firebaseConfig as typeof firebaseConfig & {
-  firestoreDatabaseId?: string;
-};
-
-const FIRESTORE_DATABASE_ID =
-  configWithDb.firestoreDatabaseId ||
-  'ai-studio-ujianpintarsmppo-c3ac990b-29d0-4eb0-baaa-85a2879105c5';
-
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, FIRESTORE_DATABASE_ID);
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 
 const provider = new GoogleAuthProvider();

@@ -31,36 +31,53 @@ export interface VerifyStudentResult {
 
 export function verifyStudentToken(
   roster: StudentIdentity[],
-  input: { identifier: string; token: string; subject: SubjectId }
+  input: { identifier?: string; token: string; subject: SubjectId }
 ): VerifyStudentResult {
   const identifierNorm = normalizeText(input.identifier || '');
   const tokenNorm = normalizeToken(input.token || '');
 
-  if (!identifierNorm || !tokenNorm) {
+  if (!tokenNorm) {
     return {
       ok: false,
-      reason: 'NIS atau Nama Lengkap dan Token ujian wajib diisi.',
+      reason: 'Token ujian wajib diisi.',
     };
   }
 
-  const matchedStudent = roster.find(
-    (s) =>
-      normalizeText(s.nis) === identifierNorm ||
-      normalizeText(s.name) === identifierNorm
-  );
+  let matchedStudent: StudentIdentity | undefined;
 
-  if (!matchedStudent) {
-    return {
-      ok: false,
-      reason: 'Identitas siswa tidak ditemukan pada daftar peserta (Excel).',
-    };
-  }
+  if (identifierNorm) {
+    matchedStudent = roster.find(
+      (s) =>
+        normalizeText(s.nis) === identifierNorm ||
+        normalizeText(s.name) === identifierNorm
+    );
 
-  if (normalizeToken(matchedStudent.token) !== tokenNorm) {
-    return {
-      ok: false,
-      reason: 'Token tidak sesuai dengan identitas siswa tersebut.',
-    };
+    if (!matchedStudent) {
+      return {
+        ok: false,
+        reason: 'Identitas siswa tidak ditemukan pada daftar peserta (Excel/Sheets).',
+      };
+    }
+
+    if (normalizeToken(matchedStudent.token) !== tokenNorm) {
+      return {
+        ok: false,
+        reason: 'Token tidak sesuai dengan identitas siswa tersebut.',
+      };
+    }
+  } else {
+    const tokenMatches = roster.filter((s) => normalizeToken(s.token) === tokenNorm);
+    if (tokenMatches.length === 0) {
+      return {
+        ok: false,
+        reason: 'Token ujian tidak ditemukan pada daftar peserta (Excel/Sheets).',
+      };
+    }
+
+    matchedStudent =
+      tokenMatches.find(
+        (s) => !s.allowedSubject || s.allowedSubject === 'semua' || s.allowedSubject === input.subject
+      ) || tokenMatches[0];
   }
 
   if (
